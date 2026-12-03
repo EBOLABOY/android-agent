@@ -17,6 +17,7 @@ import sys
 import time
 import urllib.error
 import urllib.request
+from contextlib import contextmanager
 from pathlib import Path
 
 DEFAULT_HOST = os.environ.get("AGENT_HOST", "http://127.0.0.1:8765")
@@ -222,13 +223,52 @@ def get_battery_level(adb_serial: str):
     return None
 
 
+DISPLAY_SCOPED_TOOLS = {
+    "phone_screenshot",
+    "phone_tap",
+    "phone_double_tap",
+    "phone_long_press",
+    "phone_swipe",
+    "phone_keyevent",
+    "phone_input_text",
+    "phone_tap_and_type",
+    "phone_foreground_app",
+    "phone_launch_app",
+    "phone_open_deeplink",
+}
+
+
 class MCPClient:
-    def __init__(self, base_url: str, token: str):
+    def __init__(self, base_url: str, token: str, display_id: int = 0):
         self.base_url = base_url.rstrip("/")
         self.token = token
         self.sid = None
         self.rpc_id = 0
+        self.display_id = int(display_id or 0)
+        self._launched_on_vd: set[str] = set()
         self._initialize()
+
+    @contextmanager
+    def virtual_display(self, enabled: bool, width: int = 1080, height: int = 2400, dpi: int = 440):
+        if not enabled or self.display_id > 0:
+            yield self.display_id
+            return
+        require_guard_active(self)
+        info = self.call_json("phone_vdisplay_create", {"width": width, "height": height, "dpi": dpi})
+        did = int(info["display_id"])
+        self.display_id = did
+        self._launched_on_vd.clear()
+        print(f"[vdisplay] created hidden display_id={did} ({info.get('width')}x{info.get('height')} @ {info.get('dpi')}dpi)", file=sys.stderr, flush=True)
+        try:
+            yield did
+        finally:
+            self.display_id = 0
+            self._launched_on_vd.clear()
+            try:
+                self.call_json("phone_vdisplay_destroy")
+                print(f"[vdisplay] destroyed hidden display_id={did}", file=sys.stderr, flush=True)
+            except Exception as e:
+                print(f"[vdisplay] destroy warning: {e}", file=sys.stderr, flush=True)
 
     def _post(self, payload: dict, timeout: int = 25) -> dict:
         headers = {
@@ -269,13 +309,25 @@ class MCPClient:
         )
 
     def call(self, name: str, args: dict = None) -> dict:
+        call_args = dict(args or {})
+        if self.display_id > 0 and name in DISPLAY_SCOPED_TOOLS and "display_id" not in call_args:
+            if name == "phone_launch_app":
+                pkg = str(call_args.get("package") or "").strip()
+                if pkg and pkg not in self._launched_on_vd:
+                    try:
+                        self.call("phone_stop_app", {"package": pkg})
+                        time.sleep(0.4)
+                    except Exception:
+                        pass
+                    self._launched_on_vd.add(pkg)
+            call_args["display_id"] = self.display_id
         self.rpc_id += 1
         resp = self._post(
             {
                 "jsonrpc": "2.0",
                 "id": self.rpc_id,
                 "method": "tools/call",
-                "params": {"name": name, "arguments": args or {}},
+                "params": {"name": name, "arguments": call_args},
             }
         )
         res = resp.get("result") or {}
@@ -1631,6 +1683,8 @@ def main():
     p.add_argument("--host", default=DEFAULT_HOST)
     p.add_argument("--adb", default=DEFAULT_ADB)
     p.add_argument("--out-dir", default=DEFAULT_OUT)
+    p.add_argument("--virtual-display", action="store_true", help="Run silently in a hidden offscreen VirtualDisplay (1080x2400) without disturbing Display #0")
+    p.add_argument("--display-id", type=int, default=0, help="Reuse an existing display_id (0=main screen)")
     sub = p.add_subparsers(dest="cmd", required=True)
 
     sub.add_parser("status", help="Check daemon, guard, battery, and Rewards summary")
@@ -1664,7 +1718,7 @@ def main():
 
     args = p.parse_args()
     token = resolve_token(args.adb)
-    mc = MCPClient(args.host, token)
+    mc = MCPClient(args.host, token, display_id=args.display_id)
 
     dispatch = {
         "status": cmd_status,
@@ -1677,7 +1731,9 @@ def main():
         "edge-quiz-inspect": cmd_edge_quiz_inspect,
         "edge-quiz-click": cmd_edge_quiz_click,
     }
-    dispatch[args.cmd](mc, args)
+    use_vd = bool(args.virtual_display) and args.cmd != "status"
+    with mc.virtual_display(enabled=use_vd, width=1080, height=2400, dpi=440):
+        dispatch[args.cmd](mc, args)
 
 
 if __name__ == "__main__":

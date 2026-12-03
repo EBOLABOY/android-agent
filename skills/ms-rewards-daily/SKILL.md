@@ -42,7 +42,13 @@ python3 /root/.agents/skills/ms-rewards-daily/scripts/rewards_runner.py status
 ### Step 1：Edge 浏览器 CDP 一键全清（Dashboard Daily Set + Earn 日常 + 在必应上浏览 + 打孔卡 Quests + Bonus 领取）
 
 ```bash
+# 默认主屏执行
 python3 /root/.agents/skills/ms-rewards-daily/scripts/rewards_runner.py edge-all
+
+# 推荐：隐藏虚拟屏后台静默执行（不打扰主屏，息屏/锁屏也能跑）
+python3 /root/.agents/skills/ms-rewards-daily/scripts/rewards_runner.py --virtual-display edge-all
+python3 /root/.agents/skills/ms-rewards-daily/scripts/rewards_runner.py --virtual-display bing-checkin
+python3 /root/.agents/skills/ms-rewards-daily/scripts/rewards_runner.py --virtual-display bing-read --count 10
 ```
 
 > **架构分工说明**：每日必应搜索已交由 NAS（`192.168.100.3` `/vol1/1000/Docker/rewards-farmer`）按美西工作时间（09:00–18:00 `America/Los_Angeles`）分 10 波均匀执行，因此移动端默认**跳过必应搜索**（`skipped_handled_by_nas`），专注低风控真机任务；仅当显式传入 `--with-search` 时才在手机端执行搜索。

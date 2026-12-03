@@ -12,11 +12,13 @@ import re
 import subprocess
 import sys
 import time
+import urllib.error
 import urllib.parse
 import urllib.request
+from contextlib import contextmanager
 from pathlib import Path
 
-DEFAULT_HOST = os.environ.get("AGENT_HOST", "http://192.168.100.100:8765")
+DEFAULT_HOST = os.environ.get("AGENT_HOST", "http://127.0.0.1:8765")
 DEFAULT_ADB = os.environ.get("AGENT_ADB_SERIAL", "192.168.100.100:5555")
 JD_PKG = "com.jingdong.app.mall"
 
@@ -56,6 +58,17 @@ def resolve_token(adb_serial: str) -> str:
                             return tok
         except Exception:
             pass
+    for ssh_host in ("phone", "phone-ts"):
+        try:
+            out = subprocess.check_output(
+                ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=4", ssh_host, "cat /data/adb/android_agent/config.json"],
+                stderr=subprocess.DEVNULL,
+                text=True,
+                timeout=10,
+            )
+            return json.loads(out)["bearer_token"]
+        except Exception:
+            pass
     out = subprocess.check_output(
         ["adb", "-s", adb_serial, "shell", "su -c 'cat /data/adb/android_agent/config.json'"],
         text=True,
@@ -64,13 +77,52 @@ def resolve_token(adb_serial: str) -> str:
     return json.loads(out)["bearer_token"]
 
 
+DISPLAY_SCOPED_TOOLS = {
+    "phone_screenshot",
+    "phone_tap",
+    "phone_double_tap",
+    "phone_long_press",
+    "phone_swipe",
+    "phone_keyevent",
+    "phone_input_text",
+    "phone_tap_and_type",
+    "phone_foreground_app",
+    "phone_launch_app",
+    "phone_open_deeplink",
+}
+
+
 class MCPClient:
-    def __init__(self, base_url: str, token: str):
+    def __init__(self, base_url: str, token: str, display_id: int = 0):
         self.base_url = base_url.rstrip("/")
         self.token = token
         self.sid = None
         self.rpc_id = 0
+        self.display_id = int(display_id or 0)
+        self._launched_on_vd: set[str] = set()
         self._init()
+
+    @contextmanager
+    def virtual_display(self, enabled: bool, width: int = 1080, height: int = 2400, dpi: int = 440):
+        if not enabled or self.display_id > 0:
+            yield self.display_id
+            return
+        require_guard_active(self)
+        info = self.call_json("phone_vdisplay_create", {"width": width, "height": height, "dpi": dpi})
+        did = int(info["display_id"])
+        self.display_id = did
+        self._launched_on_vd.clear()
+        print(f"[vdisplay] created hidden display_id={did} ({info.get('width')}x{info.get('height')} @ {info.get('dpi')}dpi)", file=sys.stderr, flush=True)
+        try:
+            yield did
+        finally:
+            self.display_id = 0
+            self._launched_on_vd.clear()
+            try:
+                self.call_json("phone_vdisplay_destroy")
+                print(f"[vdisplay] destroyed hidden display_id={did}", file=sys.stderr, flush=True)
+            except Exception as e:
+                print(f"[vdisplay] destroy warning: {e}", file=sys.stderr, flush=True)
 
     def _post(self, payload: dict, timeout: int = 25) -> dict:
         headers = {
@@ -85,10 +137,19 @@ class MCPClient:
             headers=headers,
             method="POST",
         )
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
-            if not self.sid:
-                self.sid = resp.headers.get("Mcp-Session-Id") or resp.headers.get("mcp-session-id")
-            return json.loads(resp.read().decode("utf-8"))
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                if not self.sid:
+                    self.sid = resp.headers.get("Mcp-Session-Id") or resp.headers.get("mcp-session-id")
+                return json.loads(resp.read().decode("utf-8"))
+        except urllib.error.URLError as e:
+            if isinstance(getattr(e, "reason", None), ConnectionRefusedError) or "Connection refused" in str(e):
+                raise RuntimeError(
+                    f"Connection refused at {self.base_url}/mcp. "
+                    "Since android-agent binds 127.0.0.1:8765 on-device, run `adb forward tcp:8765 tcp:8765` "
+                    "(or `adb -s <serial> forward tcp:8765 tcp:8765`) first."
+                ) from e
+            raise
 
     def _init(self):
         self.rpc_id += 1
@@ -102,13 +163,25 @@ class MCPClient:
         )
 
     def call(self, name: str, args: dict = None) -> dict:
+        call_args = dict(args or {})
+        if self.display_id > 0 and name in DISPLAY_SCOPED_TOOLS and "display_id" not in call_args:
+            if name == "phone_launch_app":
+                pkg = str(call_args.get("package") or "").strip()
+                if pkg and pkg not in self._launched_on_vd:
+                    try:
+                        self.call("phone_stop_app", {"package": pkg})
+                        time.sleep(0.4)
+                    except Exception:
+                        pass
+                    self._launched_on_vd.add(pkg)
+            call_args["display_id"] = self.display_id
         self.rpc_id += 1
         resp = self._post(
             {
                 "jsonrpc": "2.0",
                 "id": self.rpc_id,
                 "method": "tools/call",
-                "params": {"name": name, "arguments": args or {}},
+                "params": {"name": name, "arguments": call_args},
             }
         )
         res = resp.get("result") or {}
@@ -158,18 +231,20 @@ def find_farm_target(mc: MCPClient):
 
 def open_jd_h5_deeplink(adb_serial: str, url: str) -> bool:
     """Jump directly to a JD Babel/H5 activity via JD's openapp.jdmobile:// deep link."""
-    try:
-        params = urllib.parse.quote(json.dumps({"category": "jump", "des": "m", "url": url}, separators=(",", ":")))
-        uri = f"openapp.jdmobile://virtual?params={params}"
-        subprocess.run(
-            ["adb", "-s", adb_serial, "shell", "am", "start", "-a", "android.intent.action.VIEW", "-d", uri, JD_PKG],
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-            timeout=10,
-        )
-        return True
-    except Exception:
-        return False
+    params = urllib.parse.quote(json.dumps({"category": "jump", "des": "m", "url": url}, separators=(",", ":")))
+    uri = f"openapp.jdmobile://virtual?params={params}"
+    safe_uri = uri.replace("'", "'\\''")
+    for cmd in (
+        ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=4", "phone", f"am start -a android.intent.action.VIEW -d '{safe_uri}' {JD_PKG}"],
+        ["adb", "-s", adb_serial, "shell", "am", "start", "-a", "android.intent.action.VIEW", "-d", uri, JD_PKG],
+    ):
+        try:
+            r = subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=10)
+            if r.returncode == 0:
+                return True
+        except Exception:
+            pass
+    return False
 
 
 def ensure_farm_open(mc: MCPClient, adb_serial: str = DEFAULT_ADB) -> dict:
@@ -424,7 +499,7 @@ def do_farm_signin(mc: MCPClient, tid: str) -> dict:
     return result
 
 
-def return_to_farm_activity(mc: MCPClient) -> str:
+def return_to_farm_activity(mc: MCPClient, adb_serial: str = DEFAULT_ADB) -> str:
     """Press BACK until JD's 东东农场 BabelActivity is actually back in the foreground,
     dismissing retention modals (e.g. 看病买药 / 直播 exit popups) that eat hardware BACK.
     """
@@ -449,7 +524,7 @@ def return_to_farm_activity(mc: MCPClient) -> str:
             if attempt in (2, 4):
                 mc.call("phone_tap", {"x": 45, "y": 124, "coord_space": "image"})
                 time.sleep(1.0)
-    return ensure_farm_open(mc)["id"]
+    return ensure_farm_open(mc, adb_serial=adb_serial)["id"]
 
 
 def jitter_swipe(mc: MCPClient, x1: int, y1: int, x2: int, y2: int, duration_ms: int = 220):
@@ -475,7 +550,7 @@ def wait_farm_ready(mc: MCPClient, tid: str, timeout: float = 14.0) -> dict:
     return last
 
 
-def do_safe_browse_tasks(mc: MCPClient, tid: str, max_runs: int = 24, browse_sec: float = 8.5) -> dict:
+def do_safe_browse_tasks(mc: MCPClient, tid: str, max_runs: int = 24, browse_sec: float = 8.5, adb_serial: str = DEFAULT_ADB) -> dict:
     completed = []
     if not open_task_drawer(mc, tid):
         return {"completed": completed, "claims": 0}
@@ -585,7 +660,7 @@ def do_safe_browse_tasks(mc: MCPClient, tid: str, max_runs: int = 24, browse_sec
         # Return to 东东农场 BabelActivity in foreground and refresh WebView target_id
         mc.call("phone_keyevent", {"keycode": "BACK"})
         time.sleep(random.uniform(0.85, 1.35))
-        tid = return_to_farm_activity(mc)
+        tid = return_to_farm_activity(mc, adb_serial=adb_serial)
 
         open_task_drawer(mc, tid)
         claims += claim_all_drawer_rewards(mc, tid)
@@ -773,7 +848,7 @@ def cmd_status(mc: MCPClient, _args):
 
 def cmd_farm_water(mc: MCPClient, args):
     require_guard_active(mc)
-    t = ensure_farm_open(mc)
+    t = ensure_farm_open(mc, adb_serial=args.adb)
     tid = t["id"]
     before = read_farm_summary(mc, tid)
     wres = do_watering(
@@ -793,7 +868,7 @@ def cmd_farm_water(mc: MCPClient, args):
 
 def cmd_farm_all(mc: MCPClient, args):
     require_guard_active(mc)
-    tid = return_to_farm_activity(mc)
+    tid = return_to_farm_activity(mc, adb_serial=args.adb)
     before = wait_farm_ready(mc, tid, timeout=14.0)
     report = {"before": before}
     if report["before"].get("needPrize"):
@@ -824,18 +899,18 @@ def cmd_farm_all(mc: MCPClient, args):
 
     # 2. Daily sign-in
     report["signin"] = do_farm_signin(mc, tid)
-    tid = ensure_farm_open(mc)["id"]
+    tid = ensure_farm_open(mc, adb_serial=args.adb)["id"]
     wait_farm_ready(mc, tid, timeout=10.0)
     dismiss_popups(mc, tid)
 
     # 3. Safe 6s browse tasks (accumulate continuous water drops)
     if not args.skip_browse:
-        bres = do_safe_browse_tasks(mc, tid, max_runs=args.max_browse, browse_sec=args.browse_sec)
+        bres = do_safe_browse_tasks(mc, tid, max_runs=args.max_browse, browse_sec=args.browse_sec, adb_serial=args.adb)
         tid = bres.pop("tid", tid)
         report["browse_tasks"] = bres
 
     # 4. Complete watering milestone tasks ONLY (preserving surplus water & leaving final harvest watering for user)
-    tid = ensure_farm_open(mc)["id"]
+    tid = ensure_farm_open(mc, adb_serial=args.adb)["id"]
     wait_farm_ready(mc, tid, timeout=10.0)
     report["watering"] = do_watering(
         mc,
@@ -1440,6 +1515,8 @@ def main():
     p = argparse.ArgumentParser(description="Xiaomi 13 JD daily automation via WebView CDP")
     p.add_argument("--host", default=DEFAULT_HOST)
     p.add_argument("--adb", default=DEFAULT_ADB)
+    p.add_argument("--virtual-display", action="store_true", help="Run silently in a hidden offscreen VirtualDisplay (1080x2400) without disturbing Display #0")
+    p.add_argument("--display-id", type=int, default=0, help="Reuse an existing display_id (0=main screen)")
     sub = p.add_subparsers(dest="cmd", required=True)
 
     sub.add_parser("status", help="Check daemon, WebView CDP sockets, and 东东农场 summary")
@@ -1469,15 +1546,18 @@ def main():
     p_rev.add_argument("--dry-run", action="store_true", help="Preview generated reviews without submitting")
 
     args = p.parse_args()
-    mc = MCPClient(args.host, resolve_token(args.adb))
-    {
+    mc = MCPClient(args.host, resolve_token(args.adb), display_id=args.display_id)
+    dispatch = {
         "status": cmd_status,
         "farm-all": cmd_farm_all,
         "farm-water": cmd_farm_water,
         "bean-signin": cmd_bean_signin,
         "review-list": cmd_review_list,
         "review-all": cmd_review_all,
-    }[args.cmd](mc, args)
+    }
+    use_vd = bool(args.virtual_display) and args.cmd != "status"
+    with mc.virtual_display(enabled=use_vd, width=1080, height=2400, dpi=440):
+        dispatch[args.cmd](mc, args)
 
 
 if __name__ == "__main__":
