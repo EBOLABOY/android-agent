@@ -69,6 +69,7 @@ type ShellBackend struct {
 	clipHelperReady bool
 
 	kernel *MicroKernel
+	vdisp  *vdisplayManager
 
 	uiCacheMu  sync.RWMutex
 	uiCache    map[int]UINode
@@ -125,12 +126,16 @@ func NewShellBackend(clipHelperPath string, shellTimeout time.Duration) *ShellBa
 	}
 	b.kernel = NewMicroKernel(b.ensureClipHelper, defaultKernelIdleTimeout)
 	b.kernel.SetOnStop(b.cleanupClipHelper)
+	b.vdisp = newVDisplayManager(b.ensureClipHelper)
 	b.screenGateFunc = b.checkScreenInteractive
 	return b
 }
 
 // Close stops the micro-kernel and waits for any in-flight evdev touch gesture to release cleanly.
 func (b *ShellBackend) Close() {
+	if b.vdisp != nil {
+		b.vdisp.Stop()
+	}
 	if b.kernel != nil {
 		b.kernel.Stop("backend close")
 	}
@@ -840,6 +845,9 @@ func (b *ShellBackend) GetClipboard(ctx context.Context) (string, error) {
 }
 
 func (b *ShellBackend) StopMicroKernel(reason string) {
+	if b.vdisp != nil {
+		b.vdisp.Stop()
+	}
 	if b.kernel != nil {
 		b.kernel.Stop(reason)
 	}

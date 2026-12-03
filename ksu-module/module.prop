@@ -1,6 +1,6 @@
 id=android_agent
 name=Android Control Scaffold
-version=v1.2.1
-versionCode=1201
+version=v1.3.0
+versionCode=1300
 author=antigravity
-description=Headless Android Remote-Control Scaffold (SoM Annotated Screenshots, 4-Rotation Evdev, On-Device WaitFor, Sysfs State, UI Tree, CDP, Guard + Isolated SSH/SFTP)
+description=Headless Android Remote-Control Scaffold (Offscreen VirtualDisplay, SoM Annotated Screenshots, 4-Rotation Evdev, On-Device WaitFor, Sysfs State, UI Tree, CDP, Guard + Isolated SSH/SFTP)

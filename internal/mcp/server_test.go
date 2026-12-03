@@ -34,6 +34,8 @@ type fakeBackend struct {
 	lastDeepLink     [2]string
 	lastNotif        [3]string
 	lastStoppedPkg   string
+	lastDisplayID    int
+	vdisp            backend.VirtualDisplayInfo
 	doubleTaps       int
 	clip             string
 	shotOrigW        int
@@ -87,7 +89,11 @@ func (f *fakeBackend) DeviceState(_ context.Context) backend.DeviceState {
 func (f *fakeBackend) ScreenshotWithOptions(_ context.Context, opts backend.ScreenshotOptions) (*backend.ScreenshotResult, error) {
 	f.mu.Lock()
 	origW, origH := f.shotOrigW, f.shotOrigH
+	vd := f.vdisp
 	f.mu.Unlock()
+	if opts.DisplayID > 0 && vd.Active && vd.DisplayID == opts.DisplayID {
+		origW, origH = vd.Width, vd.Height
+	}
 	if origW <= 0 || origH <= 0 {
 		origW, origH = 1080, 2400
 	}
@@ -124,9 +130,89 @@ func (f *fakeBackend) ScreenshotWithOptions(_ context.Context, opts backend.Scre
 		CropHeight:     p.CropHeight,
 		AnnotatedCount: p.AnnotatedCount,
 		UITreeText:     uiText,
+		DisplayID:      opts.DisplayID,
 		CaptureMethod:  "fake",
 		ElapsedMs:      5,
 	}, nil
+}
+func (f *fakeBackend) CreateVirtualDisplay(_ context.Context, w, h, dpi int) (backend.VirtualDisplayInfo, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.vdisp = backend.VirtualDisplayInfo{Active: true, DisplayID: 5, Width: w, Height: h, DPI: dpi}
+	return f.vdisp, nil
+}
+func (f *fakeBackend) DestroyVirtualDisplay(_ context.Context) error {
+	f.mu.Lock()
+	f.vdisp = backend.VirtualDisplayInfo{}
+	f.mu.Unlock()
+	return nil
+}
+func (f *fakeBackend) VirtualDisplayStatus() backend.VirtualDisplayInfo {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.vdisp
+}
+func (f *fakeBackend) TapOnDisplay(_ context.Context, displayID, x, y int) error {
+	f.mu.Lock()
+	f.lastDisplayID = displayID
+	f.lastTap = [2]int{x, y}
+	f.mu.Unlock()
+	return nil
+}
+func (f *fakeBackend) DoubleTapOnDisplay(_ context.Context, displayID, x, y int) error {
+	f.mu.Lock()
+	f.lastDisplayID = displayID
+	f.lastTap = [2]int{x, y}
+	f.doubleTaps++
+	f.mu.Unlock()
+	return nil
+}
+func (f *fakeBackend) LongPressOnDisplay(_ context.Context, displayID, x, y, _ int) error {
+	f.mu.Lock()
+	f.lastDisplayID = displayID
+	f.lastTap = [2]int{x, y}
+	f.mu.Unlock()
+	return nil
+}
+func (f *fakeBackend) SwipeOnDisplay(_ context.Context, displayID, x1, y1, x2, y2, _ int) error {
+	f.mu.Lock()
+	f.lastDisplayID = displayID
+	f.lastSwipe = [4]int{x1, y1, x2, y2}
+	f.mu.Unlock()
+	return nil
+}
+func (f *fakeBackend) KeyEventOnDisplay(_ context.Context, displayID int, kc string) error {
+	f.mu.Lock()
+	f.lastDisplayID = displayID
+	f.lastKey = kc
+	f.mu.Unlock()
+	return nil
+}
+func (f *fakeBackend) InputTextOnDisplay(_ context.Context, displayID int, text, _ string, _ bool) (string, error) {
+	f.mu.Lock()
+	f.lastDisplayID = displayID
+	f.lastText = text
+	f.mu.Unlock()
+	return "clipboard-paste", nil
+}
+func (f *fakeBackend) ForegroundAppOnDisplay(_ context.Context, displayID int) (backend.ForegroundInfo, error) {
+	if displayID > 0 {
+		return backend.ForegroundInfo{Package: "com.android.settings", Activity: ".Settings"}, nil
+	}
+	return backend.ForegroundInfo{Package: "com.microsoft.emmx", Activity: ".Main"}, nil
+}
+func (f *fakeBackend) LaunchAppOnDisplay(_ context.Context, _ string, displayID int) error {
+	f.mu.Lock()
+	f.lastDisplayID = displayID
+	f.mu.Unlock()
+	return nil
+}
+func (f *fakeBackend) OpenDeepLinkOnDisplay(_ context.Context, uri, pkg string, displayID int) error {
+	f.mu.Lock()
+	f.lastDisplayID = displayID
+	f.lastDeepLink = [2]string{uri, pkg}
+	f.mu.Unlock()
+	return nil
 }
 func (f *fakeBackend) DoubleTap(_ context.Context, x, y int) error {
 	f.mu.Lock()
@@ -409,6 +495,7 @@ func TestMCPScaffoldLifecycleAndPureTools(t *testing.T) {
 	}
 	for _, mustHave := range []string{
 		"phone_status", "phone_ui_tree", "phone_tap_node", "phone_scroll_node",
+		"phone_vdisplay_create", "phone_vdisplay_destroy",
 		"phone_screenshot", "phone_double_tap", "phone_wait_for", "phone_tap", "phone_long_press", "phone_swipe",
 		"phone_keyevent", "phone_input_text", "phone_clipboard_set", "phone_clipboard_get",
 		"phone_foreground_app", "phone_launch_app", "phone_stop_app", "phone_list_apps", "phone_open_deeplink", "phone_tap_and_type",
@@ -576,6 +663,51 @@ func TestMCPScaffoldLifecycleAndPureTools(t *testing.T) {
 	})
 	if !strings.Contains(string(body), `"isError":true`) {
 		t.Fatalf("expected guarded stop_app to fail: %s", string(body))
+	}
+
+	// 7. Offscreen VirtualDisplay lifecycle + independent display_id coordinate scaling
+	_, body = postMCP(t, ts, tok, sid, map[string]any{
+		"jsonrpc": "2.0",
+		"id":      13,
+		"method":  "tools/call",
+		"params":  map[string]any{"name": "phone_vdisplay_create", "arguments": map[string]any{"width": 720, "height": 1600, "dpi": 320}},
+	})
+	if !strings.Contains(string(body), `\"display_id\":5`) {
+		t.Fatalf("phone_vdisplay_create failed: %s", string(body))
+	}
+	_, body = postMCP(t, ts, tok, sid, map[string]any{
+		"jsonrpc": "2.0",
+		"id":      14,
+		"method":  "tools/call",
+		"params":  map[string]any{"name": "phone_screenshot", "arguments": map[string]any{"display_id": 5, "width": 360}},
+	})
+	if strings.Contains(string(body), `"isError":true`) || !strings.Contains(string(body), `\"display_id\":5`) {
+		t.Fatalf("offscreen screenshot failed: %s", string(body))
+	}
+	// Tap (180, 400) on 360x800 image of display 5 (720x1600) -> physical (360, 800) on display 5
+	_, body = postMCP(t, ts, tok, sid, map[string]any{
+		"jsonrpc": "2.0",
+		"id":      15,
+		"method":  "tools/call",
+		"params":  map[string]any{"name": "phone_tap", "arguments": map[string]any{"display_id": 5, "x": 180, "y": 400, "coord_space": "image"}},
+	})
+	if strings.Contains(string(body), `"isError":true`) {
+		t.Fatalf("offscreen tap failed: %s", string(body))
+	}
+	be.mu.Lock()
+	vdID, vdTap := be.lastDisplayID, be.lastTap
+	be.mu.Unlock()
+	if vdID != 5 || vdTap != [2]int{360, 800} {
+		t.Fatalf("expected display=5 tap (360,800), got display=%d tap=%v", vdID, vdTap)
+	}
+	_, body = postMCP(t, ts, tok, sid, map[string]any{
+		"jsonrpc": "2.0",
+		"id":      16,
+		"method":  "tools/call",
+		"params":  map[string]any{"name": "phone_vdisplay_destroy"},
+	})
+	if strings.Contains(string(body), `"isError":true`) || !strings.Contains(string(body), `\"active\":false`) {
+		t.Fatalf("phone_vdisplay_destroy failed: %s", string(body))
 	}
 }
 

@@ -11,6 +11,7 @@ type ScreenshotOptions struct {
 	Quality     int
 	Crop        *imgutil.CropRect
 	Annotate    bool
+	DisplayID   int
 }
 
 type ScreenshotResult struct {
@@ -25,6 +26,7 @@ type ScreenshotResult struct {
 	CropHeight     int
 	AnnotatedCount int
 	UITreeText     string
+	DisplayID      int
 	CaptureMethod  string
 	ElapsedMs      int64
 }
@@ -85,24 +87,36 @@ type DeviceBackend interface {
 	Screenshot(ctx context.Context, targetWidth, quality int) (*ScreenshotResult, error)
 	ScreenshotWithOptions(ctx context.Context, opts ScreenshotOptions) (*ScreenshotResult, error)
 	Tap(ctx context.Context, x, y int) error
+	TapOnDisplay(ctx context.Context, displayID, x, y int) error
 	DoubleTap(ctx context.Context, x, y int) error
+	DoubleTapOnDisplay(ctx context.Context, displayID, x, y int) error
 	LongPress(ctx context.Context, x, y, durationMs int) error
+	LongPressOnDisplay(ctx context.Context, displayID, x, y, durationMs int) error
 	Swipe(ctx context.Context, x1, y1, x2, y2, durationMs int) error
+	SwipeOnDisplay(ctx context.Context, displayID, x1, y1, x2, y2, durationMs int) error
 	KeyEvent(ctx context.Context, keycode string) error
+	KeyEventOnDisplay(ctx context.Context, displayID int, keycode string) error
 	InputText(ctx context.Context, text string, method string, submit bool) (string, error)
+	InputTextOnDisplay(ctx context.Context, displayID int, text, method string, submit bool) (string, error)
 	SetClipboard(ctx context.Context, text string) error
 	GetClipboard(ctx context.Context) (string, error)
 	ForegroundApp(ctx context.Context) (ForegroundInfo, error)
+	ForegroundAppOnDisplay(ctx context.Context, displayID int) (ForegroundInfo, error)
 	LaunchApp(ctx context.Context, pkg string) error
+	LaunchAppOnDisplay(ctx context.Context, pkg string, displayID int) error
 	StopApp(ctx context.Context, pkg string) error
 	ListApps(ctx context.Context, query string, thirdPartyOnly bool, limit int) ([]string, error)
 	OpenDeepLink(ctx context.Context, uri, pkg string) error
+	OpenDeepLinkOnDisplay(ctx context.Context, uri, pkg string, displayID int) error
 	PostNotification(ctx context.Context, tag, title, text string) error
 	ListNotifications(ctx context.Context, limit int, includeOngoing bool, redact bool) ([]NotificationItem, error)
 	UITree(ctx context.Context, opts UITreeOptions) (*UITreeResult, error)
 	TapNode(ctx context.Context, id int) (*UINode, int, int, error)
 	ScrollNode(ctx context.Context, id int, direction string, distance float64, durationMs int) ([4]int, [4]int, error)
 	WaitFor(ctx context.Context, opts WaitOptions, isBlocked func() (bool, string)) (*WaitResult, error)
+	CreateVirtualDisplay(ctx context.Context, width, height, dpi int) (VirtualDisplayInfo, error)
+	DestroyVirtualDisplay(ctx context.Context) error
+	VirtualDisplayStatus() VirtualDisplayInfo
 	StopMicroKernel(reason string)
 	MicroKernelRunning() bool
 	TouchStatus() TouchStatusInfo

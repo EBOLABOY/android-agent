@@ -28,17 +28,18 @@ import (
 
 const (
 	ServerName          = "android-scaffold"
-	ServerVersion       = "1.2.1"
+	ServerVersion       = "1.3.0"
 	DefaultProtoVersion = "2025-03-26"
 	mcpSessionTTL       = 2 * time.Hour
 
-	mcpServerInstructions = `Headless Android remote-control scaffold (28 low-level primitives, zero on-device AI).
+	mcpServerInstructions = `Headless Android remote-control scaffold (30 low-level primitives, zero on-device AI).
 Follow this tiered strategy for maximum speed and lowest risk:
-1. Check phone_status first (includes zero-fork sysfs battery/screen/orientation state and guard status). If guard.state != "active", stop immediately and do not force-stop or bypass guarded apps.
-2. Browser/WebView pages (Edge, Bing, JD, etc.): prefer cdp_list_sockets -> cdp_list_targets -> cdp_command (~20ms direct DOM control, zero screenshots).
-3. Native Android UI: prefer phone_ui_tree (<50ms) + phone_tap_node / phone_scroll_node / phone_tap_and_type. Use phone_screenshot(annotate=true) when visual layout or unlabeled icons are needed (numbered [id] boxes map directly to phone_tap_node), and crop=[x1,y1,x2,y2] for fine details.
-4. Synchronization: after tapping or launching an app, use phone_wait_for(text/gone_text/package/ui_changed) instead of blind sleeps or repeated polling calls.
-5. Safety & privacy: phone_notifications_list redacts OTPs/card numbers by default (pass redact=false only when explicitly needed). Never attempt to bypass CAPTCHAs, biometric prompts, or security verifications—hand back to the user.`
+1. Check phone_status first (includes zero-fork sysfs battery/screen/orientation state, virtual_display state, and guard status). If guard.state != "active", stop immediately and do not force-stop or bypass guarded apps.
+2. Zero-disturbance background execution: call phone_vdisplay_create() to spin up a hidden offscreen VirtualDisplay (returns display_id), then pass display_id to phone_launch_app / phone_open_deeplink / phone_screenshot / phone_tap / phone_swipe / phone_input_text / phone_keyevent so the user's main screen (display 0) stays untouched (even when locked/off). Call phone_vdisplay_destroy() when finished.
+3. Browser/WebView pages (Edge, Bing, JD, etc.): prefer cdp_list_sockets -> cdp_list_targets -> cdp_command (~20ms direct DOM control, zero screenshots).
+4. Native Android UI on main screen: prefer phone_ui_tree (<50ms) + phone_tap_node / phone_scroll_node / phone_tap_and_type. Use phone_screenshot(annotate=true) when visual layout or unlabeled icons are needed (numbered [id] boxes map directly to phone_tap_node), and crop=[x1,y1,x2,y2] for fine details.
+5. Synchronization: after tapping or launching an app, use phone_wait_for(text/gone_text/package/ui_changed) instead of blind sleeps or repeated polling calls.
+6. Safety & privacy: phone_notifications_list redacts OTPs/card numbers by default (pass redact=false only when explicitly needed). Never attempt to bypass CAPTCHAs, biometric prompts, or security verifications—hand back to the user.`
 )
 
 type Server struct {
@@ -56,7 +57,7 @@ type Server struct {
 	sessions map[string]time.Time
 
 	shotMu   sync.RWMutex
-	lastShot screenshotMeta
+	lastShot map[int]screenshotMeta
 
 	srvMu      sync.Mutex
 	listener   net.Listener
@@ -113,6 +114,7 @@ func NewServer(cfg *config.Config, be backend.DeviceBackend, g *guard.Guard, cdp
 		started:    time.Now(),
 		logger:     logger,
 		sessions:   make(map[string]time.Time),
+		lastShot:   make(map[int]screenshotMeta),
 		sseCancels: make(map[int]context.CancelFunc),
 	}
 
@@ -425,6 +427,7 @@ func (s *Server) buildStatus(ctx context.Context) map[string]any {
 		"uptime_sec":          int64(time.Since(s.started).Seconds()),
 		"listen_addr":         s.cfg.ListenAddr,
 		"device":              s.backend.DeviceState(ctx),
+		"virtual_display":     s.backend.VirtualDisplayStatus(),
 		"guard":               s.guard.Status(),
 		"cdp":                 s.cdp.Probe(ctx),
 		"default_shot":        map[string]int{"width": s.cfg.ScreenshotWidth, "jpeg_quality": s.cfg.ScreenshotJPEGQuality},
@@ -780,10 +783,34 @@ func (s *Server) callTool(ctx context.Context, name string, args map[string]any)
 	}
 
 	switch name {
+	case "phone_vdisplay_create":
+		w := getInt(args, "width", 720)
+		h := getInt(args, "height", 1600)
+		dpi := getInt(args, "dpi", 320)
+		info, err := s.backend.CreateVirtualDisplay(ctx, w, h, dpi)
+		if err != nil {
+			return textErrorResult(err.Error())
+		}
+		return textJSONResult(info, false)
+
+	case "phone_vdisplay_destroy":
+		if err := s.backend.DestroyVirtualDisplay(ctx); err != nil {
+			return textErrorResult(err.Error())
+		}
+		s.shotMu.Lock()
+		for k := range s.lastShot {
+			if k > 0 {
+				delete(s.lastShot, k)
+			}
+		}
+		s.shotMu.Unlock()
+		return textJSONResult(map[string]any{"ok": true, "virtual_display": s.backend.VirtualDisplayStatus()}, false)
+
 	case "phone_screenshot":
 		width := getInt(args, "width", s.cfg.ScreenshotWidth)
 		quality := getInt(args, "quality", s.cfg.ScreenshotJPEGQuality)
 		annotate := getBool(args, "annotate", false)
+		displayID := getInt(args, "display_id", 0)
 		crop, err := parseCropRect(args["crop"])
 		if err != nil {
 			return textErrorResult(err.Error())
@@ -793,6 +820,7 @@ func (s *Server) callTool(ctx context.Context, name string, args map[string]any)
 			Quality:     quality,
 			Crop:        crop,
 			Annotate:    annotate,
+			DisplayID:   displayID,
 		})
 		if err != nil {
 			return textErrorResult(err.Error())
@@ -806,7 +834,7 @@ func (s *Server) callTool(ctx context.Context, name string, args map[string]any)
 		}
 		if res.OrigWidth > 0 && res.OrigHeight > 0 && res.Width > 0 && res.Height > 0 {
 			s.shotMu.Lock()
-			s.lastShot = screenshotMeta{
+			s.lastShot[displayID] = screenshotMeta{
 				origWidth:  res.OrigWidth,
 				origHeight: res.OrigHeight,
 				cropX:      res.CropX,
@@ -827,6 +855,7 @@ func (s *Server) callTool(ctx context.Context, name string, args map[string]any)
 			scaleY = float64(cropH) / float64(res.Height)
 		}
 		metaObj := map[string]any{
+			"display_id":      displayID,
 			"screen_width":    res.OrigWidth,
 			"screen_height":   res.OrigHeight,
 			"image_width":     res.Width,
@@ -872,14 +901,15 @@ func (s *Server) callTool(ctx context.Context, name string, args map[string]any)
 		if !okX || !okY {
 			return textErrorResult("x and y integer coordinates are required")
 		}
-		px, py, err := s.resolveCoords(ctx, x, y, getString(args, "coord_space", "physical"), getInt(args, "image_width", 0))
+		displayID := getInt(args, "display_id", 0)
+		px, py, err := s.resolveCoords(ctx, displayID, x, y, getString(args, "coord_space", "physical"), getInt(args, "image_width", 0))
 		if err != nil {
 			return textErrorResult(err.Error())
 		}
-		if err := s.backend.DoubleTap(ctx, px, py); err != nil {
+		if err := s.backend.DoubleTapOnDisplay(ctx, displayID, px, py); err != nil {
 			return textErrorResult(err.Error())
 		}
-		return textJSONResult(map[string]any{"ok": true, "x": px, "y": py}, false)
+		return textJSONResult(map[string]any{"ok": true, "display_id": displayID, "x": px, "y": py}, false)
 
 	case "phone_wait_for":
 		res, err := s.backend.WaitFor(ctx, backend.WaitOptions{
@@ -909,14 +939,15 @@ func (s *Server) callTool(ctx context.Context, name string, args map[string]any)
 		if !okX || !okY {
 			return textErrorResult("x and y integer coordinates are required")
 		}
-		px, py, err := s.resolveCoords(ctx, x, y, getString(args, "coord_space", "physical"), getInt(args, "image_width", 0))
+		displayID := getInt(args, "display_id", 0)
+		px, py, err := s.resolveCoords(ctx, displayID, x, y, getString(args, "coord_space", "physical"), getInt(args, "image_width", 0))
 		if err != nil {
 			return textErrorResult(err.Error())
 		}
-		if err := s.backend.Tap(ctx, px, py); err != nil {
+		if err := s.backend.TapOnDisplay(ctx, displayID, px, py); err != nil {
 			return textErrorResult(err.Error())
 		}
-		return textJSONResult(map[string]any{"ok": true, "x": px, "y": py}, false)
+		return textJSONResult(map[string]any{"ok": true, "display_id": displayID, "x": px, "y": py}, false)
 
 	case "phone_ui_tree":
 		opts := backend.UITreeOptions{
@@ -985,14 +1016,15 @@ func (s *Server) callTool(ctx context.Context, name string, args map[string]any)
 			return textErrorResult("x and y integer coordinates are required")
 		}
 		dur := getInt(args, "duration_ms", 800)
-		px, py, err := s.resolveCoords(ctx, x, y, getString(args, "coord_space", "physical"), getInt(args, "image_width", 0))
+		displayID := getInt(args, "display_id", 0)
+		px, py, err := s.resolveCoords(ctx, displayID, x, y, getString(args, "coord_space", "physical"), getInt(args, "image_width", 0))
 		if err != nil {
 			return textErrorResult(err.Error())
 		}
-		if err := s.backend.LongPress(ctx, px, py, dur); err != nil {
+		if err := s.backend.LongPressOnDisplay(ctx, displayID, px, py, dur); err != nil {
 			return textErrorResult(err.Error())
 		}
-		return textJSONResult(map[string]any{"ok": true, "x": px, "y": py, "duration_ms": dur}, false)
+		return textJSONResult(map[string]any{"ok": true, "display_id": displayID, "x": px, "y": py, "duration_ms": dur}, false)
 
 	case "phone_swipe":
 		x1, ok1 := getIntStrict(args, "x1")
@@ -1003,37 +1035,40 @@ func (s *Server) callTool(ctx context.Context, name string, args map[string]any)
 			return textErrorResult("x1, y1, x2, y2 integer coordinates are required")
 		}
 		dur := getInt(args, "duration_ms", 300)
+		displayID := getInt(args, "display_id", 0)
 		space := getString(args, "coord_space", "physical")
 		imgW := getInt(args, "image_width", 0)
-		px1, py1, err := s.resolveCoords(ctx, x1, y1, space, imgW)
+		px1, py1, err := s.resolveCoords(ctx, displayID, x1, y1, space, imgW)
 		if err != nil {
 			return textErrorResult(err.Error())
 		}
-		px2, py2, err := s.resolveCoords(ctx, x2, y2, space, imgW)
+		px2, py2, err := s.resolveCoords(ctx, displayID, x2, y2, space, imgW)
 		if err != nil {
 			return textErrorResult(err.Error())
 		}
-		if err := s.backend.Swipe(ctx, px1, py1, px2, py2, dur); err != nil {
+		if err := s.backend.SwipeOnDisplay(ctx, displayID, px1, py1, px2, py2, dur); err != nil {
 			return textErrorResult(err.Error())
 		}
-		return textJSONResult(map[string]any{"ok": true, "x1": px1, "y1": py1, "x2": px2, "y2": py2, "duration_ms": dur}, false)
+		return textJSONResult(map[string]any{"ok": true, "display_id": displayID, "x1": px1, "y1": py1, "x2": px2, "y2": py2, "duration_ms": dur}, false)
 
 	case "phone_keyevent":
 		key := getString(args, "keycode", "")
-		if err := s.backend.KeyEvent(ctx, key); err != nil {
+		displayID := getInt(args, "display_id", 0)
+		if err := s.backend.KeyEventOnDisplay(ctx, displayID, key); err != nil {
 			return textErrorResult(err.Error())
 		}
-		return textJSONResult(map[string]any{"ok": true, "keycode": key}, false)
+		return textJSONResult(map[string]any{"ok": true, "display_id": displayID, "keycode": key}, false)
 
 	case "phone_input_text":
 		text := getString(args, "text", "")
 		method := getString(args, "method", "auto")
 		submit := getBool(args, "submit", false)
-		used, err := s.backend.InputText(ctx, text, method, submit)
+		displayID := getInt(args, "display_id", 0)
+		used, err := s.backend.InputTextOnDisplay(ctx, displayID, text, method, submit)
 		if err != nil {
 			return textErrorResult(err.Error())
 		}
-		return textJSONResult(map[string]any{"ok": true, "method": used, "length": len([]rune(text)), "submitted": submit}, false)
+		return textJSONResult(map[string]any{"ok": true, "display_id": displayID, "method": used, "length": len([]rune(text)), "submitted": submit}, false)
 
 	case "phone_clipboard_set":
 		text := getString(args, "text", "")
@@ -1086,7 +1121,8 @@ func (s *Server) callTool(ctx context.Context, name string, args map[string]any)
 		return textJSONResult(map[string]any{"count": len(items), "redacted": redact, "notifications": items}, false)
 
 	case "phone_foreground_app":
-		info, err := s.backend.ForegroundApp(ctx)
+		displayID := getInt(args, "display_id", 0)
+		info, err := s.backend.ForegroundAppOnDisplay(ctx, displayID)
 		if err != nil {
 			return textErrorResult(err.Error())
 		}
@@ -1094,13 +1130,14 @@ func (s *Server) callTool(ctx context.Context, name string, args map[string]any)
 
 	case "phone_launch_app":
 		pkg := getString(args, "package", "")
+		displayID := getInt(args, "display_id", 0)
 		if s.isGuardedPackage(pkg) {
 			return textErrorResult(fmt.Sprintf("package %q is restricted by game-guard", pkg))
 		}
-		if err := s.backend.LaunchApp(ctx, pkg); err != nil {
+		if err := s.backend.LaunchAppOnDisplay(ctx, pkg, displayID); err != nil {
 			return textErrorResult(err.Error())
 		}
-		return textJSONResult(map[string]any{"ok": true, "package": pkg}, false)
+		return textJSONResult(map[string]any{"ok": true, "package": pkg, "display_id": displayID}, false)
 
 	case "phone_open_deeplink":
 		uriStr := strings.TrimSpace(getString(args, "uri", ""))
@@ -1108,13 +1145,14 @@ func (s *Server) callTool(ctx context.Context, name string, args map[string]any)
 			return textErrorResult("uri is required")
 		}
 		pkg := strings.TrimSpace(getString(args, "package", ""))
+		displayID := getInt(args, "display_id", 0)
 		if s.isGuardedPackage(pkg) {
 			return textErrorResult(fmt.Sprintf("package %q is restricted by game-guard", pkg))
 		}
-		if err := s.backend.OpenDeepLink(ctx, uriStr, pkg); err != nil {
+		if err := s.backend.OpenDeepLinkOnDisplay(ctx, uriStr, pkg, displayID); err != nil {
 			return textErrorResult(err.Error())
 		}
-		return textJSONResult(map[string]any{"ok": true, "uri": uriStr, "package": pkg}, false)
+		return textJSONResult(map[string]any{"ok": true, "uri": uriStr, "package": pkg, "display_id": displayID}, false)
 
 	case "phone_tap_and_type":
 		text := getString(args, "text", "")
@@ -1123,6 +1161,7 @@ func (s *Server) callTool(ctx context.Context, name string, args map[string]any)
 		}
 		method := getString(args, "method", "auto")
 		submit := getBool(args, "submit", false)
+		displayID := getInt(args, "display_id", 0)
 		waitMs := getInt(args, "wait_ms", 350)
 		if waitMs < 0 {
 			waitMs = 0
@@ -1136,7 +1175,7 @@ func (s *Server) callTool(ctx context.Context, name string, args map[string]any)
 		}
 
 		var px, py int
-		if nodeID > 0 {
+		if nodeID > 0 && displayID <= 0 {
 			_, tx, ty, err := s.backend.TapNode(ctx, nodeID)
 			if err != nil {
 				return textErrorResult(err.Error())
@@ -1146,13 +1185,13 @@ func (s *Server) callTool(ctx context.Context, name string, args map[string]any)
 			x, okX := getIntStrict(args, "x")
 			y, okY := getIntStrict(args, "y")
 			if !okX || !okY {
-				return textErrorResult("either node_id > 0 or (x, y) integer coordinates are required")
+				return textErrorResult("either node_id > 0 (on display 0) or (x, y) integer coordinates are required")
 			}
-			tx, ty, err := s.resolveCoords(ctx, x, y, getString(args, "coord_space", "physical"), getInt(args, "image_width", 0))
+			tx, ty, err := s.resolveCoords(ctx, displayID, x, y, getString(args, "coord_space", "physical"), getInt(args, "image_width", 0))
 			if err != nil {
 				return textErrorResult(err.Error())
 			}
-			if err := s.backend.Tap(ctx, tx, ty); err != nil {
+			if err := s.backend.TapOnDisplay(ctx, displayID, tx, ty); err != nil {
 				return textErrorResult(err.Error())
 			}
 			px, py = tx, ty
@@ -1170,18 +1209,19 @@ func (s *Server) callTool(ctx context.Context, name string, args map[string]any)
 		if blocked, reason := s.guard.IsActionBlocked(); blocked {
 			return textErrorResult(reason)
 		}
-		used, err := s.backend.InputText(ctx, text, method, submit)
+		used, err := s.backend.InputTextOnDisplay(ctx, displayID, text, method, submit)
 		if err != nil {
 			return textErrorResult(err.Error())
 		}
 		return textJSONResult(map[string]any{
-			"ok":        true,
-			"node_id":   nodeID,
-			"x":         px,
-			"y":         py,
-			"method":    used,
-			"length":    len([]rune(text)),
-			"submitted": submit,
+			"ok":         true,
+			"display_id": displayID,
+			"node_id":    nodeID,
+			"x":          px,
+			"y":          py,
+			"method":     used,
+			"length":     len([]rune(text)),
+			"submitted":  submit,
 		}, false)
 
 	case "post_notification":
@@ -1294,12 +1334,12 @@ func (s *Server) isGuardedPackage(pkg string) bool {
 	return false
 }
 
-func (s *Server) resolveCoords(ctx context.Context, x, y int, space string, imageWidth int) (int, int, error) {
+func (s *Server) resolveCoords(ctx context.Context, displayID, x, y int, space string, imageWidth int) (int, int, error) {
 	if strings.ToLower(strings.TrimSpace(space)) != "image" {
 		return x, y, nil
 	}
 	s.shotMu.RLock()
-	shot := s.lastShot
+	shot := s.lastShot[displayID]
 	s.shotMu.RUnlock()
 
 	if shot.origWidth > 0 && shot.origHeight > 0 && shot.width > 0 && shot.height > 0 {
@@ -1324,6 +1364,16 @@ func (s *Server) resolveCoords(ctx context.Context, x, y int, space string, imag
 
 	if imageWidth <= 0 {
 		imageWidth = s.cfg.ScreenshotWidth
+	}
+	if displayID > 0 {
+		vd := s.backend.VirtualDisplayStatus()
+		if vd.Active && vd.DisplayID == displayID && vd.Width > 0 {
+			if vd.Width <= imageWidth {
+				return x, y, nil
+			}
+			scale := float64(vd.Width) / float64(imageWidth)
+			return int(math.Round(float64(x) * scale)), int(math.Round(float64(y) * scale)), nil
+		}
 	}
 	scr, err := s.backend.ScreenInfo(ctx)
 	if err != nil || scr.Width <= 0 || scr.Height <= 0 {
@@ -1380,26 +1430,45 @@ func toolDefinitions() []map[string]any {
 			},
 		},
 		{
-			"name":        "phone_screenshot",
-			"description": "Capture the phone screen locally, optionally crop [x1,y1,x2,y2] and draw Set-of-Mark [id] UI node boxes (annotate=true), resize proportionally (default width 720px), and return JPEG + coordinate metadata.",
+			"name":        "phone_vdisplay_create",
+			"description": "Create a hidden offscreen VirtualDisplay (OWN_DISPLAY_GROUP + ALWAYS_UNLOCKED + DESTROY_CONTENT_ON_REMOVAL) so apps can run silently in the background without disturbing Display #0 (works even when the physical screen is off/locked). Returns display_id.",
 			"inputSchema": map[string]any{
 				"type": "object",
 				"properties": map[string]any{
-					"width":    map[string]any{"type": "integer", "description": "Target image width in pixels (default 720)"},
-					"quality":  map[string]any{"type": "integer", "description": "JPEG quality 1-100 (default 70)"},
-					"annotate": map[string]any{"type": "boolean", "description": "Overlay numbered Set-of-Mark [id] boxes from live phone_ui_tree onto the screenshot (default false)"},
-					"crop":     map[string]any{"type": "array", "items": map[string]any{"type": "integer"}, "minItems": 4, "maxItems": 4, "description": "Optional physical-coordinate crop rect [x1, y1, x2, y2]"},
+					"width":  map[string]any{"type": "integer", "description": "Virtual display width in pixels (default 720)"},
+					"height": map[string]any{"type": "integer", "description": "Virtual display height in pixels (default 1600)"},
+					"dpi":    map[string]any{"type": "integer", "description": "Virtual display density DPI (default 320)"},
+				},
+			},
+		},
+		{
+			"name":        "phone_vdisplay_destroy",
+			"description": "Destroy the active hidden offscreen VirtualDisplay and release all offscreen resources cleanly without moving apps to Display #0.",
+			"inputSchema": map[string]any{"type": "object", "properties": map[string]any{}},
+		},
+		{
+			"name":        "phone_screenshot",
+			"description": "Capture the phone screen (Display #0 or offscreen virtual display via display_id), optionally crop [x1,y1,x2,y2] and draw Set-of-Mark [id] UI node boxes (annotate=true on display 0), resize proportionally, and return JPEG + coordinate metadata.",
+			"inputSchema": map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"display_id": map[string]any{"type": "integer", "description": "Target display ID (0 = main physical screen; >0 = active virtual display)"},
+					"width":      map[string]any{"type": "integer", "description": "Target image width in pixels (default 720)"},
+					"quality":    map[string]any{"type": "integer", "description": "JPEG quality 1-100 (default 70)"},
+					"annotate":   map[string]any{"type": "boolean", "description": "Overlay numbered Set-of-Mark [id] boxes from live phone_ui_tree onto the screenshot (default false)"},
+					"crop":       map[string]any{"type": "array", "items": map[string]any{"type": "integer"}, "minItems": 4, "maxItems": 4, "description": "Optional physical-coordinate crop rect [x1, y1, x2, y2]"},
 				},
 			},
 		},
 		{
 			"name":        "phone_double_tap",
-			"description": "Double-tap on screen coordinates via hardware evdev touch (supports physical or screenshot image coordinates).",
+			"description": "Double-tap on screen coordinates (supports physical or screenshot image coordinates, and optional display_id for offscreen virtual display).",
 			"inputSchema": map[string]any{
 				"type": "object",
 				"properties": map[string]any{
 					"x":           map[string]any{"type": "integer"},
 					"y":           map[string]any{"type": "integer"},
+					"display_id":  map[string]any{"type": "integer", "description": "Target display ID (default 0)"},
 					"coord_space": map[string]any{"type": "string", "enum": []string{"physical", "image"}, "description": "Coordinate space (default physical)"},
 					"image_width": map[string]any{"type": "integer", "description": "Reference screenshot width when coord_space='image'"},
 				},
@@ -1423,12 +1492,13 @@ func toolDefinitions() []map[string]any {
 		},
 		{
 			"name":        "phone_tap",
-			"description": "Tap on screen coordinates. Supports physical screen coordinates (default) or screenshot image coordinates (coord_space='image').",
+			"description": "Tap on screen coordinates. Supports physical screen coordinates (default), screenshot image coordinates (coord_space='image'), and optional display_id for offscreen virtual display.",
 			"inputSchema": map[string]any{
 				"type": "object",
 				"properties": map[string]any{
 					"x":           map[string]any{"type": "integer"},
 					"y":           map[string]any{"type": "integer"},
+					"display_id":  map[string]any{"type": "integer", "description": "Target display ID (default 0)"},
 					"coord_space": map[string]any{"type": "string", "enum": []string{"physical", "image"}, "description": "Coordinate space (default physical)"},
 					"image_width": map[string]any{"type": "integer", "description": "Reference screenshot width when coord_space='image' (default 720)"},
 				},
@@ -1437,12 +1507,13 @@ func toolDefinitions() []map[string]any {
 		},
 		{
 			"name":        "phone_long_press",
-			"description": "Long press on screen coordinates for duration_ms milliseconds.",
+			"description": "Long press on screen coordinates for duration_ms milliseconds (supports optional display_id).",
 			"inputSchema": map[string]any{
 				"type": "object",
 				"properties": map[string]any{
 					"x":           map[string]any{"type": "integer"},
 					"y":           map[string]any{"type": "integer"},
+					"display_id":  map[string]any{"type": "integer", "description": "Target display ID (default 0)"},
 					"duration_ms": map[string]any{"type": "integer", "description": "Press duration in ms (default 800)"},
 					"coord_space": map[string]any{"type": "string", "enum": []string{"physical", "image"}},
 					"image_width": map[string]any{"type": "integer"},
@@ -1452,7 +1523,7 @@ func toolDefinitions() []map[string]any {
 		},
 		{
 			"name":        "phone_swipe",
-			"description": "Swipe from (x1, y1) to (x2, y2) over duration_ms milliseconds.",
+			"description": "Swipe from (x1, y1) to (x2, y2) over duration_ms milliseconds (supports optional display_id).",
 			"inputSchema": map[string]any{
 				"type": "object",
 				"properties": map[string]any{
@@ -1460,6 +1531,7 @@ func toolDefinitions() []map[string]any {
 					"y1":          map[string]any{"type": "integer"},
 					"x2":          map[string]any{"type": "integer"},
 					"y2":          map[string]any{"type": "integer"},
+					"display_id":  map[string]any{"type": "integer", "description": "Target display ID (default 0)"},
 					"duration_ms": map[string]any{"type": "integer", "description": "Swipe duration in ms (default 300)"},
 					"coord_space": map[string]any{"type": "string", "enum": []string{"physical", "image"}},
 					"image_width": map[string]any{"type": "integer"},
@@ -1469,24 +1541,26 @@ func toolDefinitions() []map[string]any {
 		},
 		{
 			"name":        "phone_keyevent",
-			"description": "Send an Android keyevent (e.g. HOME, BACK, RECENTS, ENTER, DEL, PASTE, POWER, WAKEUP, VOLUME_UP, VOLUME_DOWN, or numeric keycode).",
+			"description": "Send an Android keyevent (HOME, BACK, RECENTS, ENTER, DEL, PASTE, etc.) to display_id (default 0).",
 			"inputSchema": map[string]any{
 				"type": "object",
 				"properties": map[string]any{
-					"keycode": map[string]any{"type": "string"},
+					"keycode":    map[string]any{"type": "string"},
+					"display_id": map[string]any{"type": "integer", "description": "Target display ID (default 0)"},
 				},
 				"required": []string{"keycode"},
 			},
 		},
 		{
 			"name":        "phone_input_text",
-			"description": "Input text into the currently focused field. Supports full UTF-8/Chinese via clipboard paste or fast ASCII input.",
+			"description": "Input text into the currently focused field on display_id (default 0). Supports full UTF-8/Chinese via clipboard paste or fast ASCII input.",
 			"inputSchema": map[string]any{
 				"type": "object",
 				"properties": map[string]any{
-					"text":   map[string]any{"type": "string"},
-					"method": map[string]any{"type": "string", "enum": []string{"auto", "clipboard", "input"}, "description": "Input strategy (default auto)"},
-					"submit": map[string]any{"type": "boolean", "description": "Send ENTER after inputting text"},
+					"text":       map[string]any{"type": "string"},
+					"display_id": map[string]any{"type": "integer", "description": "Target display ID (default 0)"},
+					"method":     map[string]any{"type": "string", "enum": []string{"auto", "clipboard", "input"}, "description": "Input strategy (default auto)"},
+					"submit":     map[string]any{"type": "boolean", "description": "Send ENTER after inputting text"},
 				},
 				"required": []string{"text"},
 			},
@@ -1549,41 +1623,49 @@ func toolDefinitions() []map[string]any {
 		},
 		{
 			"name":        "phone_foreground_app",
-			"description": "Get the currently focused foreground package and activity name.",
-			"inputSchema": map[string]any{"type": "object", "properties": map[string]any{}},
-		},
-		{
-			"name":        "phone_launch_app",
-			"description": "Launch an installed Android app by package name (e.g. com.microsoft.emmx).",
+			"description": "Get the currently focused foreground package and activity name on display_id (default 0).",
 			"inputSchema": map[string]any{
 				"type": "object",
 				"properties": map[string]any{
-					"package": map[string]any{"type": "string"},
+					"display_id": map[string]any{"type": "integer", "description": "Target display ID (default 0)"},
+				},
+			},
+		},
+		{
+			"name":        "phone_launch_app",
+			"description": "Launch an installed Android app by package name on display_id (default 0; pass virtual display_id to launch silently offscreen).",
+			"inputSchema": map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"package":    map[string]any{"type": "string"},
+					"display_id": map[string]any{"type": "integer", "description": "Target display ID (default 0)"},
 				},
 				"required": []string{"package"},
 			},
 		},
 		{
 			"name":        "phone_open_deeplink",
-			"description": "Open an Android deep link or URL intent directly with an optional target package.",
+			"description": "Open an Android deep link or URL intent directly on display_id (default 0) with an optional target package.",
 			"inputSchema": map[string]any{
 				"type": "object",
 				"properties": map[string]any{
-					"uri":     map[string]any{"type": "string", "description": "Deep link URI or URL to open"},
-					"package": map[string]any{"type": "string", "description": "Optional target Android package name"},
+					"uri":        map[string]any{"type": "string", "description": "Deep link URI or URL to open"},
+					"package":    map[string]any{"type": "string", "description": "Optional target Android package name"},
+					"display_id": map[string]any{"type": "integer", "description": "Target display ID (default 0)"},
 				},
 				"required": []string{"uri"},
 			},
 		},
 		{
 			"name":        "phone_tap_and_type",
-			"description": "Tap an input field (by node_id from phone_ui_tree or x/y coordinates), wait briefly for focus, and type UTF-8 text.",
+			"description": "Tap an input field (by node_id from phone_ui_tree on display 0, or x/y coordinates on any display_id), wait briefly for focus, and type UTF-8 text.",
 			"inputSchema": map[string]any{
 				"type": "object",
 				"properties": map[string]any{
-					"node_id":     map[string]any{"type": "integer", "description": "Input element [id] from phone_ui_tree (preferred)"},
+					"node_id":     map[string]any{"type": "integer", "description": "Input element [id] from phone_ui_tree (preferred on display 0)"},
 					"x":           map[string]any{"type": "integer", "description": "Fallback X coordinate when node_id is not used"},
 					"y":           map[string]any{"type": "integer", "description": "Fallback Y coordinate when node_id is not used"},
+					"display_id":  map[string]any{"type": "integer", "description": "Target display ID (default 0)"},
 					"coord_space": map[string]any{"type": "string", "enum": []string{"physical", "image"}, "description": "Coordinate space for x/y (default physical)"},
 					"image_width": map[string]any{"type": "integer", "description": "Reference screenshot width when coord_space='image'"},
 					"text":        map[string]any{"type": "string", "description": "Text to enter into the field"},

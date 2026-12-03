@@ -133,19 +133,36 @@ func (b *ShellBackend) DoubleTap(ctx context.Context, x, y int) error {
 	return b.Tap(ctx, x, y)
 }
 
-// ScreenshotWithOptions captures the display, optionally crops and draws Set-of-Mark [id]
-// bounding boxes from a fresh in-memory UI tree, then scales and JPEG-encodes in pure Go.
+// ScreenshotWithOptions captures the display (main display 0 or offscreen virtual display >0),
+// optionally crops and draws Set-of-Mark [id] bounding boxes from a fresh in-memory UI tree,
+// then scales and JPEG-encodes in pure Go.
 func (b *ShellBackend) ScreenshotWithOptions(ctx context.Context, opts ScreenshotOptions) (*ScreenshotResult, error) {
-	if !opts.Annotate && opts.Crop == nil {
+	if opts.DisplayID <= 0 && !opts.Annotate && opts.Crop == nil {
 		return b.Screenshot(ctx, opts.TargetWidth, opts.Quality)
 	}
 	cctx, cancel := b.withTimeout(ctx)
 	defer cancel()
 
 	start := time.Now()
+	var srcImg image.Image
+	captureMethod := "screencap-raw"
+
+	if opts.DisplayID > 0 {
+		rawOut, err := b.vdisp.CaptureRaw(cctx, opts.DisplayID)
+		if err != nil {
+			return nil, err
+		}
+		rgba, err := imgutil.DecodeRawScreencap(rawOut)
+		if err != nil {
+			return nil, fmt.Errorf("decode virtual display frame: %w", err)
+		}
+		srcImg = rgba
+		captureMethod = fmt.Sprintf("vdisplay-imagereader-d%d", opts.DisplayID)
+	}
+
 	var boxes []imgutil.AnnotationBox
 	var uiText string
-	if opts.Annotate {
+	if opts.Annotate && opts.DisplayID <= 0 {
 		if treeRes, err := b.UITree(cctx, UITreeOptions{}); err == nil && treeRes != nil {
 			uiText = treeRes.Text
 			boxes = make([]imgutil.AnnotationBox, 0, len(treeRes.Nodes))
@@ -155,25 +172,25 @@ func (b *ShellBackend) ScreenshotWithOptions(ctx context.Context, opts Screensho
 		}
 	}
 
-	var srcImg image.Image
-	captureMethod := "screencap-raw"
-	rawOut, rawErr := exec.CommandContext(cctx, "/system/bin/screencap").Output()
-	if rawErr == nil && len(rawOut) > 16 {
-		if rgba, err := imgutil.DecodeRawScreencap(rawOut); err == nil {
-			srcImg = rgba
-		}
-	}
 	if srcImg == nil {
-		pngOut, pngErr := exec.CommandContext(cctx, "/system/bin/screencap", "-p").Output()
-		if pngErr != nil {
-			return nil, fmt.Errorf("screencap failed (raw=%v, png=%v)", rawErr, pngErr)
+		rawOut, rawErr := exec.CommandContext(cctx, "/system/bin/screencap").Output()
+		if rawErr == nil && len(rawOut) > 16 {
+			if rgba, err := imgutil.DecodeRawScreencap(rawOut); err == nil {
+				srcImg = rgba
+			}
 		}
-		decoded, err := png.Decode(bytes.NewReader(pngOut))
-		if err != nil {
-			return nil, fmt.Errorf("decode screencap png: %w", err)
+		if srcImg == nil {
+			pngOut, pngErr := exec.CommandContext(cctx, "/system/bin/screencap", "-p").Output()
+			if pngErr != nil {
+				return nil, fmt.Errorf("screencap failed (raw=%v, png=%v)", rawErr, pngErr)
+			}
+			decoded, err := png.Decode(bytes.NewReader(pngOut))
+			if err != nil {
+				return nil, fmt.Errorf("decode screencap png: %w", err)
+			}
+			srcImg = decoded
+			captureMethod = "screencap-png-fallback"
 		}
-		srcImg = decoded
-		captureMethod = "screencap-png-fallback"
 	}
 
 	proc, err := imgutil.ProcessImage(srcImg, imgutil.ProcessOptions{
@@ -186,10 +203,12 @@ func (b *ShellBackend) ScreenshotWithOptions(ctx context.Context, opts Screensho
 		return nil, err
 	}
 
-	b.screenMu.Lock()
-	b.cachedScreen.Width = proc.OrigWidth
-	b.cachedScreen.Height = proc.OrigHeight
-	b.screenMu.Unlock()
+	if opts.DisplayID <= 0 {
+		b.screenMu.Lock()
+		b.cachedScreen.Width = proc.OrigWidth
+		b.cachedScreen.Height = proc.OrigHeight
+		b.screenMu.Unlock()
+	}
 
 	return &ScreenshotResult{
 		JPEG:           proc.JPEG,
@@ -203,6 +222,7 @@ func (b *ShellBackend) ScreenshotWithOptions(ctx context.Context, opts Screensho
 		CropHeight:     proc.CropHeight,
 		AnnotatedCount: proc.AnnotatedCount,
 		UITreeText:     uiText,
+		DisplayID:      opts.DisplayID,
 		CaptureMethod:  captureMethod,
 		ElapsedMs:      time.Since(start).Milliseconds(),
 	}, nil
