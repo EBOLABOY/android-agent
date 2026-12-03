@@ -108,15 +108,19 @@ def main():
         check_abort(r_ms)
 
     if not args.skip_jd and not aborted_reason:
-        r_farm = run_step(
-            "JD 东东农场",
-            [sys.executable, str(JD_RUNNER), *jd_common, "farm-all", "--max-browse", "24", "--browse-sec", str(args.jd_browse_sec)],
-        )
-        results.append(r_farm)
-        if not check_abort(r_farm):
-            r_bean = run_step("JD 领京豆刮卡", [sys.executable, str(JD_RUNNER), *jd_common, "bean-signin"])
-            results.append(r_bean)
-            check_abort(r_bean)
+        jd_cmd = [
+            sys.executable,
+            str(JD_RUNNER),
+            *jd_common,
+            "daily",
+            "--max-browse",
+            "24",
+            "--browse-sec",
+            str(args.jd_browse_sec),
+        ]
+        r_jd = run_step("JD Daily (东东农场 + 天天刮京豆)", jd_cmd)
+        results.append(r_jd)
+        check_abort(r_jd)
 
     failed = bool(aborted_reason) or any(r["rc"] != 0 or bool(r.get("stopped_reason")) for r in results)
     summary = {

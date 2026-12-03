@@ -1,4 +1,4 @@
-# Android Control Scaffold (`v1.4.0`)
+# Android Control Scaffold (`v1.4.1`)
 
 Headless KernelSU remote-control scaffold for Android (tested on Xiaomi 13 / HyperOS / Android 16).
 
@@ -36,7 +36,11 @@ One KernelSU module (`/data/adb/modules/android_agent`) supervises two isolated 
 All endpoints require `Authorization: Bearer <token>` and enforce Host/Origin DNS-rebinding checks.
 
 - **Status & Guard**: `phone_status` (includes zero-fork sysfs battery/screen/rotation/Wi-Fi state + `virtual_display` status), `agent_pause`, `agent_resume`
-- **Offscreen VirtualDisplay (Zero-Disturbance Background Execution)**: `phone_vdisplay_create`, `phone_vdisplay_destroy` — creates a hidden `OWN_DISPLAY_GROUP + ALWAYS_UNLOCKED + DESTROY_CONTENT_ON_REMOVAL` VirtualDisplay backed by `ImageReader` (~30ms frame capture, zero main-screen disruption even when physical screen is off/locked). Pass `display_id` to `phone_launch_app`, `phone_open_deeplink`, `phone_screenshot`, `phone_tap`, `phone_double_tap`, `phone_long_press`, `phone_swipe`, `phone_keyevent`, `phone_input_text`, `phone_tap_and_type`, `phone_foreground_app`.
+- **Offscreen VirtualDisplay (Zero-Disturbance Background Execution)**: `phone_vdisplay_create(preset="balanced"|"eco"|"hd")`, `phone_vdisplay_destroy` — creates a hidden `OWN_DISPLAY_GROUP + ALWAYS_UNLOCKED + DESTROY_CONTENT_ON_REMOVAL` VirtualDisplay backed by `ImageReader` (zero main-screen disruption even when physical screen is off/locked; auto-recreates cleanly when switching presets):
+  - `balanced` (**default**): `720×1600 @ 300dpi` (`384×853 dp`, 1:1 with `screenshot_width=720`, -56% RGBA RAM, ~42ms on-device capture, ~59 KB JPEG)
+  - `eco`: `540×1200 @ 220dpi` (`393×873 dp`, 1:1 no-resize, -75% RGBA RAM, ~18ms on-device capture, ~38 KB JPEG)
+  - `hd`: `1080×2400 @ 440dpi` (on-demand full resolution)
+  Pass `display_id` to `phone_launch_app`, `phone_open_deeplink`, `phone_screenshot`, `phone_tap`, `phone_double_tap`, `phone_long_press`, `phone_swipe`, `phone_keyevent`, `phone_input_text`, `phone_tap_and_type`, `phone_foreground_app`.
 - **Observation & Sync**: `phone_ui_tree` (`<50ms` in-memory UiAutomation), `phone_screenshot` (supports `annotate=true` Set-of-Mark `[id]` boxes and `crop=[x1,y1,x2,y2]`), `phone_wait_for` (on-device ~180ms UI polling), `phone_foreground_app`, `phone_notifications_list` (with local OTP/card PII redaction)
 - **Interaction (4-Rotation Evdev)**: `phone_tap`, `phone_double_tap`, `phone_tap_node`, `phone_scroll_node`, `phone_long_press`, `phone_swipe`, `phone_keyevent`, `phone_input_text`, `phone_tap_and_type`
 - **Clipboard & App Lifecycle**: `phone_clipboard_set`, `phone_clipboard_get` (optional PII redaction), `phone_list_apps`, `phone_launch_app`, `phone_stop_app`, `phone_open_deeplink`, `post_notification`
@@ -57,7 +61,7 @@ This runs:
 2. Full host unit & race tests (`go test -v -race ./...`, including `agentd` MCP/backend/guard/CDP and `ksu-sshd` auth/CIDR/loopback-forward tests)
 3. Static `linux/arm64` cross-compilation of `ksu-module/bin/agentd` and `ksu-module/bin/ksu-sshd`
 4. ELF static linkage verification
-5. Flashable KernelSU module packaging (`dist/android-scaffold-v1.4.0.zip`)
+5. Flashable KernelSU module packaging (`dist/android-scaffold-v1.4.1.zip`)
 
 ---
 
@@ -69,7 +73,7 @@ Forward the phone's loopback MCP port over the encrypted SSH tunnel (works over 
 ssh -N -L 127.0.0.1:8765:127.0.0.1:8765 root@<phone-ip> -p 2222
 ```
 
-Remote automation skills (`skills/ms-rewards-daily`, `skills/jd-daily`) or any remote MCP client (Antigravity, Codex CLI, Claude Code, Cursor via `scripts/xiaomi13-mcp-bridge`) then talk directly to `http://127.0.0.1:8765/mcp`.
+Remote automation skills (`skills/ms-rewards-daily`, `skills/jd-daily`, `skills/xiaomi13-android-ops`) or any remote MCP client (Antigravity, Codex CLI, Claude Code, Cursor via `scripts/xiaomi13-mcp-bridge`) then talk directly to `http://127.0.0.1:8765/mcp` (defaulting to hidden VirtualDisplay `balanced` mode for daily tasks).
 
 ---
 

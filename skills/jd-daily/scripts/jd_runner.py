@@ -44,6 +44,14 @@ def resolve_token(adb_serial: str) -> str:
     env_tok = os.environ.get("AGENT_TOKEN", "").strip()
     if env_tok:
         return env_tok
+    tok_file = Path.home() / ".config" / "android-scaffold" / "token"
+    if tok_file.exists():
+        try:
+            tok = tok_file.read_text(encoding="utf-8").strip()
+            if tok:
+                return tok
+        except Exception:
+            pass
     mcp_cfg = Path.home() / ".gemini" / "config" / "mcp_config.json"
     if mcp_cfg.exists():
         try:
@@ -105,8 +113,46 @@ class MCPClient:
         self.sid = None
         self.rpc_id = 0
         self.display_id = int(display_id or 0)
+        self.coord_w = 720
+        self.coord_h = 1600
+        self.vd_preset = None
         self._launched_on_vd: set[str] = set()
         self._init()
+        if self.display_id > 0:
+            self._sync_coord_canvas_from_status()
+
+    def _set_coord_canvas(self, width: int, height: int):
+        w = int(width or 720)
+        h = int(height or 1600)
+        if w <= 720:
+            self.coord_w, self.coord_h = w, h
+        else:
+            self.coord_w = 720
+            self.coord_h = int(round(h * 720.0 / w))
+
+    def _sync_coord_canvas_from_status(self):
+        try:
+            st = self.call_json("phone_status")
+            vd = st.get("virtual_display") or {}
+            if vd.get("active") and int(vd.get("display_id") or 0) == self.display_id:
+                self._set_coord_canvas(vd.get("width", 720), vd.get("height", 1600))
+        except Exception:
+            pass
+
+    def scale_ref(self, x: int, y: int) -> tuple[int, int]:
+        """Scale 720x1600 reference coordinates to the active display's coord_space='image' canvas."""
+        sx = int(round(x * self.coord_w / 720.0))
+        sy = int(round(y * self.coord_h / 1600.0))
+        return max(1, min(self.coord_w - 1, sx)), max(1, min(self.coord_h - 1, sy))
+
+    def tap_ref(self, x: int, y: int):
+        sx, sy = self.scale_ref(x, y)
+        return self.call("phone_tap", {"x": sx, "y": sy, "coord_space": "image"})
+
+    def swipe_ref(self, x1: int, y1: int, x2: int, y2: int, duration_ms: int = 220):
+        sx1, sy1 = self.scale_ref(x1, y1)
+        sx2, sy2 = self.scale_ref(x2, y2)
+        return self.call("phone_swipe", {"x1": sx1, "y1": sy1, "x2": sx2, "y2": sy2, "duration_ms": duration_ms, "coord_space": "image"})
 
     @contextmanager
     def virtual_display(self, enabled: bool, preset: str = "balanced"):
@@ -118,12 +164,16 @@ class MCPClient:
         info = self.call_json("phone_vdisplay_create", {"preset": preset, "width": w, "height": h, "dpi": dpi})
         did = int(info["display_id"])
         self.display_id = did
+        self.vd_preset = preset
+        self._set_coord_canvas(info.get("width", w), info.get("height", h))
         self._launched_on_vd.clear()
-        print(f"[vdisplay] created hidden display_id={did} ({info.get('width')}x{info.get('height')} @ {info.get('dpi')}dpi)", file=sys.stderr, flush=True)
+        print(f"[vdisplay] created hidden display_id={did} ({info.get('width')}x{info.get('height')} @ {info.get('dpi')}dpi, preset={preset})", file=sys.stderr, flush=True)
         try:
             yield did
         finally:
             self.display_id = 0
+            self.vd_preset = None
+            self.coord_w, self.coord_h = 720, 1600
             self._launched_on_vd.clear()
             try:
                 self.call_json("phone_vdisplay_destroy")
@@ -236,13 +286,27 @@ def find_farm_target(mc: MCPClient):
     return None
 
 
-def open_jd_h5_deeplink(adb_serial: str, url: str) -> bool:
-    """Jump directly to a JD Babel/H5 activity via JD's openapp.jdmobile:// deep link."""
+def open_jd_h5_deeplink(mc: MCPClient, url: str, adb_serial: str = DEFAULT_ADB) -> bool:
+    """Jump directly to a JD Babel/H5 activity via JD's openapp.jdmobile:// deep link on mc.display_id."""
     params = urllib.parse.quote(json.dumps({"category": "jump", "des": "m", "url": url}, separators=(",", ":")))
     uri = f"openapp.jdmobile://virtual?params={params}"
+    if mc.display_id > 0 and JD_PKG not in mc._launched_on_vd:
+        try:
+            mc.call("phone_stop_app", {"package": JD_PKG})
+            time.sleep(0.4)
+        except Exception:
+            pass
+        mc._launched_on_vd.add(JD_PKG)
+    try:
+        mc.call("phone_open_deeplink", {"uri": uri, "package": JD_PKG})
+        return True
+    except Exception:
+        if mc.display_id > 0:
+            return False
     safe_uri = uri.replace("'", "'\\''")
     for cmd in (
         ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=4", "phone", f"am start -a android.intent.action.VIEW -d '{safe_uri}' {JD_PKG}"],
+        ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=5", "phone-ts", f"am start -a android.intent.action.VIEW -d '{safe_uri}' {JD_PKG}"],
         ["adb", "-s", adb_serial, "shell", "am", "start", "-a", "android.intent.action.VIEW", "-d", uri, JD_PKG],
     ):
         try:
@@ -257,14 +321,14 @@ def open_jd_h5_deeplink(adb_serial: str, url: str) -> bool:
 def ensure_farm_open(mc: MCPClient, adb_serial: str = DEFAULT_ADB) -> dict:
     """Bring JD foreground and ensure 东东农场 WebView target is live."""
     mc.call("phone_launch_app", {"package": JD_PKG})
-    time.sleep(1.8)
+    time.sleep(2.2 if mc.display_id > 0 else 1.8)
     t = find_farm_target(mc)
     if t:
         return t
 
-    # Primary: direct JD deep link to 东东农场 (works regardless of active bottom tab!)
-    if open_jd_h5_deeplink(adb_serial, "https://pro.m.jd.com/mall/active/42HV4J3Q87B2xFQMJk81PCc1mEs3/index.html"):
-        for _ in range(8):
+    # Primary: direct JD deep link to 东东农场 (routes to active VirtualDisplay automatically!)
+    if open_jd_h5_deeplink(mc, "https://pro.m.jd.com/mall/active/42HV4J3Q87B2xFQMJk81PCc1mEs3/index.html", adb_serial=adb_serial):
+        for _ in range(10):
             time.sleep(1.0)
             t = find_farm_target(mc)
             if t:
@@ -285,12 +349,12 @@ def ensure_farm_open(mc: MCPClient, adb_serial: str = DEFAULT_ADB) -> dict:
         if t:
             return t
 
-    mc.call("phone_tap", {"x": 155, "y": 1515, "coord_space": "image"})
+    mc.tap_ref(155, 1515)
     time.sleep(0.8)
-    mc.call("phone_tap", {"x": 155, "y": 1515, "coord_space": "image"})
+    mc.tap_ref(155, 1515)
     time.sleep(1.0)
 
-    mc.call("phone_tap", {"x": 300, "y": 200, "coord_space": "image"})
+    mc.tap_ref(300, 200)
     time.sleep(1.2)
     mc.call("phone_input_text", {"text": "东东农场", "method": "clipboard", "submit": True})
     for _ in range(12):
@@ -498,7 +562,7 @@ def do_farm_signin(mc: MCPClient, tid: str) -> dict:
         time.sleep(1.5)
     else:
         # Fallback: tap known sign-in button center if inline
-        mc.call("phone_tap", {"x": 360, "y": 668, "coord_space": "image"})
+        mc.tap_ref(360, 668)
         time.sleep(2.0)
         mc.call("phone_keyevent", {"keycode": "BACK"})
         time.sleep(1.5)
@@ -524,12 +588,12 @@ def return_to_farm_activity(mc: MCPClient, adb_serial: str = DEFAULT_ADB) -> str
         else:
             if attempt in (1, 3):
                 # Dismiss common JD center-bottom retention modal 'X' (e.g. 看病买药 5京豆弹窗)
-                mc.call("phone_tap", {"x": 360, "y": 1142, "coord_space": "image"})
+                mc.tap_ref(360, 1142)
                 time.sleep(0.8)
             mc.call("phone_keyevent", {"keycode": "BACK"})
             time.sleep(1.0)
             if attempt in (2, 4):
-                mc.call("phone_tap", {"x": 45, "y": 124, "coord_space": "image"})
+                mc.tap_ref(45, 124)
                 time.sleep(1.0)
     return ensure_farm_open(mc, adb_serial=adb_serial)["id"]
 
@@ -541,7 +605,7 @@ def jitter_swipe(mc: MCPClient, x1: int, y1: int, x2: int, y2: int, duration_ms:
     jy1 = max(350, min(1300, y1 + random.randint(-20, 20)))
     jy2 = max(350, min(1300, y2 + random.randint(-20, 20)))
     dur = max(110, duration_ms + random.randint(-40, 40))
-    return mc.call("phone_swipe", {"x1": jx1, "y1": jy1, "x2": jx2, "y2": jy2, "duration_ms": dur, "coord_space": "image"})
+    return mc.swipe_ref(jx1, jy1, jx2, jy2, duration_ms=dur)
 
 
 def wait_farm_ready(mc: MCPClient, tid: str, timeout: float = 14.0) -> dict:
@@ -873,15 +937,14 @@ def cmd_farm_water(mc: MCPClient, args):
     print(json.dumps({"before": before, "watering": wres, "after": after}, ensure_ascii=False, indent=2))
 
 
-def cmd_farm_all(mc: MCPClient, args):
+def run_farm_all(mc: MCPClient, args) -> dict:
     require_guard_active(mc)
     tid = return_to_farm_activity(mc, adb_serial=args.adb)
     before = wait_farm_ready(mc, tid, timeout=14.0)
-    report = {"before": before}
+    report = {"display_id": mc.display_id, "vd_preset": mc.vd_preset, "before": before}
     if report["before"].get("needPrize"):
         report["stopped_reason"] = "prize_selection_required"
-        print(json.dumps(report, ensure_ascii=False, indent=2))
-        return
+        return report
 
     dismiss_popups(mc, tid)
 
@@ -911,8 +974,14 @@ def cmd_farm_all(mc: MCPClient, args):
     dismiss_popups(mc, tid)
 
     # 3. Safe 6s browse tasks (accumulate continuous water drops)
-    if not args.skip_browse:
-        bres = do_safe_browse_tasks(mc, tid, max_runs=args.max_browse, browse_sec=args.browse_sec, adb_serial=args.adb)
+    if not getattr(args, "skip_browse", False):
+        bres = do_safe_browse_tasks(
+            mc,
+            tid,
+            max_runs=getattr(args, "max_browse", 24),
+            browse_sec=getattr(args, "browse_sec", 8.5),
+            adb_serial=args.adb,
+        )
         tid = bres.pop("tid", tid)
         report["browse_tasks"] = bres
 
@@ -922,10 +991,10 @@ def cmd_farm_all(mc: MCPClient, args):
     report["watering"] = do_watering(
         mc,
         tid,
-        rounds=args.max_water_rounds,
-        mode=args.water_mode,
-        keep_water=args.keep_water,
-        allow_mature=args.allow_mature,
+        rounds=getattr(args, "max_water_rounds", 30),
+        mode=getattr(args, "water_mode", "tasks"),
+        keep_water=getattr(args, "keep_water", 0),
+        allow_mature=getattr(args, "allow_mature", False),
     )
 
     # 5. Final check of task drawer for any newly completed rewards
@@ -934,6 +1003,11 @@ def cmd_farm_all(mc: MCPClient, args):
         close_task_drawer(mc, tid)
 
     report["after"] = read_farm_summary(mc, tid)
+    return report
+
+
+def cmd_farm_all(mc: MCPClient, args):
+    report = run_farm_all(mc, args)
     print(json.dumps(report, ensure_ascii=False, indent=2))
 
 
@@ -948,16 +1022,16 @@ def find_bean_target(mc: MCPClient):
     return None
 
 
-def cmd_bean_signin(mc: MCPClient, args):
-    """Open JD 领京豆 (天天刮京豆 Babel activity) via native search (avoids broken bean.m.jd.com JFE 52)
+def run_bean_signin(mc: MCPClient, args) -> dict:
+    """Open JD 领京豆 (天天刮京豆 Babel activity) via deep link on active display_id
     and trigger real tap on '立即刮卡'.
     """
     require_guard_active(mc)
-    float_rect = get_floating_ssh_touch_rect(args.adb)
+    float_rect = None if mc.display_id > 0 else get_floating_ssh_touch_rect(args.adb)
     t = find_bean_target(mc)
     if not t:
-        if open_jd_h5_deeplink(args.adb, "https://pro.m.jd.com/mall/active/4E1fFrgX1eGtWTc5KBNFzXMrh6xn/index.html"):
-            for _ in range(7):
+        if open_jd_h5_deeplink(mc, "https://pro.m.jd.com/mall/active/4E1fFrgX1eGtWTc5KBNFzXMrh6xn/index.html", adb_serial=args.adb):
+            for _ in range(9):
                 time.sleep(1.0)
                 t = find_bean_target(mc)
                 if t:
@@ -971,29 +1045,32 @@ def cmd_bean_signin(mc: MCPClient, args):
             time.sleep(1.2)
         mc.call("phone_launch_app", {"package": JD_PKG})
         time.sleep(1.5)
-        mc.call("phone_tap", {"x": 155, "y": 1515, "coord_space": "image"})
+        mc.tap_ref(155, 1515)
         time.sleep(0.8)
-        mc.call("phone_tap", {"x": 155, "y": 1515, "coord_space": "image"})
+        mc.tap_ref(155, 1515)
         time.sleep(1.0)
-        mc.call("phone_tap", {"x": 300, "y": 200, "coord_space": "image"})
+        mc.tap_ref(300, 200)
         time.sleep(1.1)
         mc.call("phone_input_text", {"text": "领京豆", "method": "clipboard", "submit": True})
         time.sleep(3.2)
 
-        # Find and tap red '进入' button safely avoiding floating SSH window
-        xml = dump_ui_xml(args.adb)
-        check_captcha(xml)
-        nodes = parse_jd_nodes(xml)
-        enter_nd = next((n for n in nodes if n["text"] in ("进入", "领88豆")), None)
-        if enter_nd:
-            x1, y1, x2, y2 = enter_nd["bounds"]
-            cx, cy = (x1 + x2) // 2, (y1 + y2) // 2
-            if not point_in_rect(cx, cy, float_rect):
-                mc.call("phone_tap", {"x": cx, "y": cy, "coord_space": "screen"})
+        # Find and tap red '进入' button safely avoiding floating SSH window (Display #0 only)
+        if mc.display_id == 0:
+            xml = dump_ui_xml(args.adb)
+            check_captcha(xml)
+            nodes = parse_jd_nodes(xml)
+            enter_nd = next((n for n in nodes if n["text"] in ("进入", "领88豆")), None)
+            if enter_nd:
+                x1, y1, x2, y2 = enter_nd["bounds"]
+                cx, cy = (x1 + x2) // 2, (y1 + y2) // 2
+                if not point_in_rect(cx, cy, float_rect):
+                    mc.call("phone_tap", {"x": cx, "y": cy, "coord_space": "screen"})
+                else:
+                    mc.tap_ref(625, 305)
             else:
-                mc.call("phone_tap", {"x": 625, "y": 305, "coord_space": "image"})
+                mc.tap_ref(625, 305)
         else:
-            mc.call("phone_tap", {"x": 625, "y": 305, "coord_space": "image"})
+            mc.tap_ref(625, 305)
         for _ in range(8):
             time.sleep(1.0)
             t = find_bean_target(mc)
@@ -1031,13 +1108,13 @@ def cmd_bean_signin(mc: MCPClient, args):
     action = "no_scratch_button"
     rect = info.get("rect")
     if rect and rect.get("text") == "立即刮卡":
-        # Convert CSS viewport coords -> 720x1600 image coords if vw available, else safe (360, 535)
+        # Convert CSS viewport coords -> 720x1600 ref coords, then scale to active display canvas
         vw = rect.get("vw") or 393
         tx = int(round(rect["x"] * 720.0 / vw))
         ty = int(round(rect["y"] * 720.0 / vw))
         if not (200 <= ty <= 900):
             tx, ty = 360, 535
-        mc.call("phone_tap", {"x": tx, "y": ty, "coord_space": "image"})
+        mc.tap_ref(tx, ty)
         action = f"tapped_scratch_card({tx},{ty})"
         time.sleep(2.5)
     elif rect:
@@ -1045,7 +1122,40 @@ def cmd_bean_signin(mc: MCPClient, args):
 
     after_txt = mc.eval_js(JD_PKG, tid, "(document.body?.innerText || '').slice(0, 400)") or ""
     worth_after = (re.search(r"可抵[\d.]+元", after_txt) or [None])[0]
-    print(json.dumps({"action": action, "worth_before": info.get("worth"), "worth_after": worth_after}, ensure_ascii=False, indent=2))
+    return {
+        "display_id": mc.display_id,
+        "vd_preset": mc.vd_preset,
+        "action": action,
+        "worth_before": info.get("worth"),
+        "worth_after": worth_after,
+    }
+
+
+def cmd_bean_signin(mc: MCPClient, args):
+    res = run_bean_signin(mc, args)
+    print(json.dumps(res, ensure_ascii=False, indent=2))
+
+
+def cmd_daily(mc: MCPClient, args):
+    """Run full JD daily suite (东东农场 + 天天刮京豆) inside ONE hidden VirtualDisplay session."""
+    t0 = time.monotonic()
+    out = {
+        "mode": "virtual_display" if mc.display_id > 0 else "physical_display",
+        "display_id": mc.display_id,
+        "vd_preset": mc.vd_preset,
+        "farm": None,
+        "bean": None,
+        "stopped_reason": "",
+    }
+    if not getattr(args, "skip_farm", False):
+        farm_res = run_farm_all(mc, args)
+        out["farm"] = farm_res
+        if farm_res.get("stopped_reason"):
+            out["stopped_reason"] = farm_res["stopped_reason"]
+    if not getattr(args, "skip_bean", False) and not out["stopped_reason"]:
+        out["bean"] = run_bean_signin(mc, args)
+    out["elapsed_sec"] = round(time.monotonic() - t0, 1)
+    print(json.dumps(out, ensure_ascii=False, indent=2))
 
 
 # ---------------------------------------------------------------------------
@@ -1519,15 +1629,27 @@ def cmd_review_all(mc: MCPClient, args):
 
 
 def main():
-    p = argparse.ArgumentParser(description="Xiaomi 13 JD daily automation via WebView CDP")
+    p = argparse.ArgumentParser(description="Xiaomi 13 JD daily automation via WebView CDP (VirtualDisplay default)")
     p.add_argument("--host", default=DEFAULT_HOST)
     p.add_argument("--adb", default=DEFAULT_ADB)
-    p.add_argument("--virtual-display", action="store_true", help="Run silently in a hidden offscreen VirtualDisplay without disturbing Display #0")
+    p.add_argument("--virtual-display", action="store_true", default=True, help="Run silently in a hidden offscreen VirtualDisplay (default: on for daily/farm/bean)")
+    p.add_argument("--physical-display", "--no-virtual-display", dest="physical_display", action="store_true", help="Run on physical main screen (Display #0) instead of hidden VirtualDisplay")
     p.add_argument("--vd-preset", choices=["balanced", "eco", "hd"], default="balanced", help="VirtualDisplay resolution preset: balanced (720x1600@300, default), eco (540x1200@220), hd (1080x2400@440)")
-    p.add_argument("--display-id", type=int, default=0, help="Reuse an existing display_id (0=main screen)")
+    p.add_argument("--display-id", type=int, default=0, help="Reuse an existing display_id (0=auto-create VirtualDisplay unless --physical-display)")
     sub = p.add_subparsers(dest="cmd", required=True)
 
-    sub.add_parser("status", help="Check daemon, WebView CDP sockets, and 东东农场 summary")
+    sub.add_parser("status", help="Check daemon, WebView CDP sockets, and 东东农场 summary (read-only)")
+
+    p_daily = sub.add_parser("daily", help="One-shot JD daily suite inside ONE hidden VirtualDisplay (东东农场 + 天天刮京豆)")
+    p_daily.add_argument("--water-mode", choices=["tasks", "all", "fixed"], default="tasks")
+    p_daily.add_argument("--max-water-rounds", type=int, default=30)
+    p_daily.add_argument("--keep-water", type=int, default=0)
+    p_daily.add_argument("--allow-mature", action="store_true")
+    p_daily.add_argument("--max-browse", type=int, default=24)
+    p_daily.add_argument("--browse-sec", type=float, default=8.5)
+    p_daily.add_argument("--skip-browse", action="store_true")
+    p_daily.add_argument("--skip-farm", action="store_true")
+    p_daily.add_argument("--skip-bean", action="store_true")
 
     p_all = sub.add_parser("farm-all", help="Run full 东东农场 daily water-accumulation flow (signin + safe browse + watering tasks)")
     p_all.add_argument("--water-mode", choices=["tasks", "all", "fixed"], default="tasks", help="tasks (default): only complete watering milestone tasks & save surplus water; all: pour all water; fixed: click --max-water-rounds times")
@@ -1546,8 +1668,8 @@ def main():
 
     sub.add_parser("bean-signin", help="Open 领京豆 H5 inside JD WebView and click daily sign-in")
 
-    sub.add_parser("review-list", help="List pending JD orders in 评价中心 WebView")
-    p_rev = sub.add_parser("review-all", help="Auto-submit high-quality 5-star text reviews (方案B) for pending JD orders")
+    sub.add_parser("review-list", help="List pending JD orders in 评价中心 WebView (Display #0)")
+    p_rev = sub.add_parser("review-all", help="Auto-submit high-quality 5-star text reviews (方案B) for pending JD orders (Display #0 native UI)")
     p_rev.add_argument("--max-count", type=int, default=30, help="Max pending orders to review (default 30)")
     p_rev.add_argument("--delay", type=float, default=2.5, help="Pause in seconds between reviews (default 2.5)")
     p_rev.add_argument("--reviews-json", default="", help="Optional JSON file mapping product-title substrings to bespoke review text")
@@ -1557,13 +1679,15 @@ def main():
     mc = MCPClient(args.host, resolve_token(args.adb), display_id=args.display_id)
     dispatch = {
         "status": cmd_status,
+        "daily": cmd_daily,
         "farm-all": cmd_farm_all,
         "farm-water": cmd_farm_water,
         "bean-signin": cmd_bean_signin,
         "review-list": cmd_review_list,
         "review-all": cmd_review_all,
     }
-    use_vd = bool(args.virtual_display) and args.cmd != "status"
+    vd_default_cmds = {"daily", "farm-all", "farm-water", "bean-signin"}
+    use_vd = (not args.physical_display) and args.display_id == 0 and (args.cmd in vd_default_cmds)
     with mc.virtual_display(enabled=use_vd, preset=args.vd_preset):
         dispatch[args.cmd](mc, args)
 
