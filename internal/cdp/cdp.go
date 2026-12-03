@@ -171,6 +171,38 @@ func readProcOomAdj(pid int) (int, bool) {
 	return adj, true
 }
 
+// IsPIDFrozen reports whether pid is currently frozen by Android/HyperOS cgroup freezer.
+func IsPIDFrozen(pid int) bool {
+	return isPIDFrozen(pid)
+}
+
+// ProcessNameForPID returns the primary command name (argv[0]) for pid from /proc/<pid>/cmdline.
+func ProcessNameForPID(pid int) string {
+	return readProcCmdline(pid)
+}
+
+// ExtractFrozenPID parses the trailing "(pid=12345)" suffix from an ErrTargetFrozen error.
+func ExtractFrozenPID(err error) int {
+	if err == nil || !errors.Is(err, ErrTargetFrozen) {
+		return 0
+	}
+	msg := err.Error()
+	idx := strings.LastIndex(msg, "(pid=")
+	if idx < 0 {
+		return 0
+	}
+	rest := msg[idx+len("(pid="):]
+	end := strings.IndexByte(rest, ')')
+	if end <= 0 {
+		return 0
+	}
+	pid, convErr := strconv.Atoi(strings.TrimSpace(rest[:end]))
+	if convErr != nil || pid <= 0 {
+		return 0
+	}
+	return pid
+}
+
 func isPIDFrozen(pid int) bool {
 	if pid <= 0 {
 		return false

@@ -251,12 +251,45 @@ class MCPClient:
         return json.loads(self.call(name, args)["content"][0]["text"])
 
     def cdp(self, socket: str, target_id: str, method: str, params: dict = None) -> dict:
-        args = {"socket": socket, "method": method}
-        if target_id:
-            args["target_id"] = target_id
-        if params is not None:
-            args["params"] = params
-        return self.call_json("cdp_command", args)["result"]
+        backoffs = (0.6, 1.2, 2.0)
+        last_err = None
+        for attempt in range(len(backoffs) + 1):
+            args = {"socket": socket, "method": method}
+            if target_id:
+                args["target_id"] = target_id
+            if params is not None:
+                args["params"] = params
+            try:
+                return self.call_json("cdp_command", args)["result"]
+            except RuntimeError as e:
+                last_err = e
+                low = str(e).lower()
+                is_frozen = "cdp target process is frozen" in low
+                is_unavail = any(
+                    k in low
+                    for k in (
+                        "connection refused",
+                        "abstract socket unavailable",
+                        "no devtools socket found",
+                        "cdp websocket closed",
+                        "cdp read frame",
+                        "eof",
+                    )
+                )
+                if attempt >= len(backoffs) or not (is_frozen or is_unavail):
+                    raise
+                print(
+                    f"[cdp] transient error on {method} (attempt {attempt + 1}/{len(backoffs)}, frozen={is_frozen}): {str(e)[:140]}",
+                    file=sys.stderr,
+                    flush=True,
+                )
+                if self.display_id > 0:
+                    try:
+                        self.call("phone_launch_app", {"package": JD_PKG})
+                    except Exception:
+                        pass
+                time.sleep(backoffs[attempt])
+        raise last_err
 
     def eval_js(self, socket: str, target_id: str, expr: str):
         r = self.cdp(socket, target_id, "Runtime.evaluate", {"expression": expr, "returnByValue": True})

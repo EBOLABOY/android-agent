@@ -268,6 +268,7 @@ class MCPClient:
         self.coord_h = 1600
         self.vd_preset = None
         self._launched_on_vd: set[str] = set()
+        self._target_rebind: dict[str, str] = {}
         self._initialize()
         if self.display_id > 0:
             self._sync_coord_canvas_from_status()
@@ -326,6 +327,7 @@ class MCPClient:
             self.vd_preset = None
             self.coord_w, self.coord_h = 720, 1600
             self._launched_on_vd.clear()
+            self._target_rebind.clear()
             try:
                 self.call_json("phone_vdisplay_destroy")
                 print(f"[vdisplay] destroyed hidden display_id={did}", file=sys.stderr, flush=True)
@@ -402,15 +404,96 @@ class MCPClient:
         res = self.call(name, args)
         return json.loads(res["content"][0]["text"])
 
+    def _cdp_owner_package(self, socket: str = None) -> str:
+        sel = (socket or "").strip().lstrip("@")
+        if sel and "." in sel and "devtools_remote" not in sel:
+            return sel
+        if not sel or "chrome_devtools_remote" in sel or "edge" in sel.lower():
+            return "com.microsoft.emmx"
+        return ""
+
+    def _recover_cdp_target(self, target_id: str, socket: str = None, frozen: bool = False) -> str:
+        pkg = self._cdp_owner_package(socket)
+        if pkg:
+            # Launch on active VirtualDisplay (already in _launched_on_vd -> skips phone_stop_app,
+            # triggering clean HyperOS `am start --display <did>` thaw or relaunch if process died).
+            try:
+                self.call("phone_launch_app", {"package": pkg})
+            except Exception:
+                pass
+        if frozen:
+            return target_id
+
+        # Socket refused / target lost: wait for DevTools socket to come back and rebind target_id if needed
+        for _ in range(10):
+            time.sleep(0.8)
+            try:
+                list_args = {"socket": socket} if socket else {}
+                res = self.call_json("cdp_list_targets", list_args)
+                if not res.get("available"):
+                    continue
+                targets = [t for t in (res.get("targets") or []) if t.get("type") == "page"]
+                if not targets:
+                    continue
+                if target_id and any(t.get("id") == target_id for t in targets):
+                    return target_id
+                if socket == BING_PKG:
+                    cand = next((t for t in targets if t.get("title") == "Rewards" or "miniapps" in (t.get("url") or "")), None)
+                    if not cand:
+                        cand = next((t for t in targets if "superapp.msn.com/homepagefeed" in (t.get("url") or "")), targets[0])
+                else:
+                    cand = next((t for t in targets if "rewards.bing.com" in (t.get("url") or "")), None)
+                    if not cand:
+                        cand = next((t for t in targets if (t.get("url") or "").startswith("http")), targets[0])
+                new_tid = cand["id"]
+                if target_id and new_tid != target_id:
+                    self._target_rebind[target_id] = new_tid
+                    print(f"[cdp] rebound target {target_id} -> {new_tid} ({cand.get('url', '')[:60]})", file=sys.stderr, flush=True)
+                return new_tid
+            except Exception:
+                continue
+        return target_id
+
     def cdp(self, target_id: str, method: str, params: dict = None, socket: str = None) -> dict:
-        args = {"method": method}
-        if socket:
-            args["socket"] = socket
-        if target_id:
-            args["target_id"] = target_id
-        if params is not None:
-            args["params"] = params
-        return self.call_json("cdp_command", args)["result"]
+        cur_tid = self._target_rebind.get(target_id, target_id) if target_id else target_id
+        backoffs = (0.6, 1.2, 2.0)
+        last_err = None
+        for attempt in range(len(backoffs) + 1):
+            args = {"method": method}
+            if socket:
+                args["socket"] = socket
+            if cur_tid:
+                args["target_id"] = cur_tid
+            if params is not None:
+                args["params"] = params
+            try:
+                return self.call_json("cdp_command", args)["result"]
+            except RuntimeError as e:
+                last_err = e
+                low = str(e).lower()
+                is_frozen = "cdp target process is frozen" in low
+                is_unavail = any(
+                    k in low
+                    for k in (
+                        "connection refused",
+                        "abstract socket unavailable",
+                        "no devtools socket found",
+                        "no matching cdp target",
+                        "cdp websocket closed",
+                        "cdp read frame",
+                        "eof",
+                    )
+                )
+                if attempt >= len(backoffs) or not (is_frozen or is_unavail):
+                    raise
+                print(
+                    f"[cdp] transient error on {method} (attempt {attempt + 1}/{len(backoffs)}, frozen={is_frozen}): {str(e)[:140]}",
+                    file=sys.stderr,
+                    flush=True,
+                )
+                cur_tid = self._recover_cdp_target(cur_tid, socket=socket, frozen=is_frozen)
+                time.sleep(backoffs[attempt])
+        raise last_err
 
     def eval_js(self, target_id: str, expr: str, await_promise: bool = False, socket: str = None):
         params = {"expression": expr, "returnByValue": True}
@@ -471,7 +554,36 @@ def ensure_edge_target(mc: MCPClient) -> str:
 
 def parse_earn_snapshot(mc: MCPClient, tid: str, open_modal: bool = True) -> dict:
     mc.cdp(tid, "Page.navigate", {"url": "https://rewards.bing.com/earn"})
-    time.sleep(3.8)
+    time.sleep(1.5)
+    # Wait for SPA hydration (avoid reading transient unhydrated 0/40 or partial balance)
+    for _ in range(11):
+        ready_chk = mc.eval_js(
+            tid,
+            r"""
+            (() => {
+              const raw = document.body ? document.body.innerText : "";
+              const lines = raw.split("\n").map(s => s.trim()).filter(Boolean);
+              const ptsLine = lines.find(l => /^\d{1,3}(,\d{3})+$/.test(l) || (/^\d{4,}$/.test(l)));
+              const hasExplore = lines.some(l => /^(在必应上浏览|在必应上探索|Explore on Bing)$/i.test(l));
+              const hasKeep = lines.some(l => /^(日常任务|Daily activities|More activities|Keep earning|继续赚取)$/i.test(l));
+              return {
+                ready: document.readyState,
+                onEarn: location.pathname.includes("/earn"),
+                hydrated: Boolean(ptsLine && (hasExplore || hasKeep)),
+                len: raw.length,
+              };
+            })()
+            """,
+        ) or {}
+        if not ready_chk.get("onEarn"):
+            mc.cdp(tid, "Page.navigate", {"url": "https://rewards.bing.com/earn"})
+            time.sleep(1.5)
+            continue
+        if ready_chk.get("ready") == "complete" and ready_chk.get("hydrated"):
+            time.sleep(0.5)
+            break
+        time.sleep(0.6)
+
     data = mc.eval_js(
         tid,
         f"""
@@ -482,25 +594,34 @@ def parse_earn_snapshot(mc: MCPClient, tid: str, open_modal: bool = True) -> dic
           const needLogin = /登录|Sign in/i.test(document.title) || location.hostname.includes("login.live.com");
 
           const lines = rawText.split("\\n").map(s => s.trim()).filter(Boolean);
-          const availIdx = lines.findIndex(l => /^\\d{{1,3}}(,\\d{{3}})*$/.test(l));
-          const availPts = availIdx >= 0 ? lines[availIdx] : null;
+          const availIdx = lines.findIndex(l => /^\\d{{1,3}}(,\\d{{3}})+$/.test(l) || /^\\d{{4,}}$/.test(l));
+          const availFallbackIdx = availIdx >= 0 ? availIdx : lines.findIndex(l => /^\\d{{1,3}}(,\\d{{3}})*$/.test(l));
+          const availPts = availFallbackIdx >= 0 ? lines[availFallbackIdx] : null;
           const todayIdx = lines.findIndex(l => /^(今日积分|今天要点|Today['’]s points)$/i.test(l));
           const todayPts = (todayIdx >= 0 && todayIdx + 1 < lines.length) ? lines[todayIdx + 1] : null;
 
-          // Extract "Explore on Bing / 在必应上浏览" activated cards
+          // Strict completion matcher: matches standalone line "已完成"/"完成"/"Completed" or end-of-card "完成",
+          // explicitly rejecting substrings like "未完成" or "完成任务".
+          function isCardDone(el, flatText) {{
+            const cardLines = (el.innerText || "").split("\\n").map(s => s.trim()).filter(Boolean);
+            if (cardLines.some(l => /^(已完成|完成|Completed)$/i.test(l))) return true;
+            return /(?:^|[\\s\\d])(?:已完成|Completed)(?:[\\s.,!]|$)|(?:^|[\\s\\d])完成(?:\\s*$)/i.test(flatText);
+          }}
+
+          // Extract "Explore on Bing / 在必应上浏览 / 在必应上探索" activated cards
           const exploreCards = [];
           const dailyCards = [];
           const allLinks = Array.from(document.querySelectorAll("a"));
           const reAct = /已激活|Activated/i;
-          const reDone = /已完成|Completed/i;
           const reTomorrow = /明天解锁|Unlocks tomorrow/i;
           for (const a of allLinks) {{
             const t = (a.innerText || "").replace(/\\s+/g, " ").trim();
             if (!t || t.length > 220) continue;
             const href = a.getAttribute("href") || "";
-            if (reAct.test(t) && !reDone.test(t) && !reTomorrow.test(t)) {{
+            const done = isCardDone(a, t);
+            if (reAct.test(t) && !done && !reTomorrow.test(t)) {{
               exploreCards.push({{text: t, href}});
-            }} else if (/\\+\\d+/.test(t) && !reDone.test(t) && !reTomorrow.test(t) && !reAct.test(t)) {{
+            }} else if (/\\+\\d+/.test(t) && !done && !reTomorrow.test(t) && !reAct.test(t)) {{
               if (href.includes("bing.com") || href.includes("rewards.bing.com") || href.startsWith("/")) {{
                 dailyCards.push({{text: t, href}});
               }}
@@ -522,7 +643,7 @@ def parse_earn_snapshot(mc: MCPClient, tid: str, open_modal: bool = True) -> dic
           }}
 
           const idxExplore = lines.findIndex(l => /^(在必应上浏览|在必应上探索|Explore on Bing)$/i.test(l));
-          const idxDaily = lines.findIndex(l => /^(日常任务|Daily activities|More activities)$/i.test(l));
+          const idxDaily = lines.findIndex(l => /^(日常任务|Daily activities|More activities|Keep earning|继续赚取)$/i.test(l));
           return {{
             url: location.href,
             title: document.title,
@@ -727,12 +848,46 @@ def complete_dashboard_daily_set(mc: MCPClient, tid: str) -> tuple:
         tid,
         """
         (() => {
+          function isCardDone(el, flatText) {
+            const cardLines = (el.innerText || "").split("\\n").map(s => s.trim()).filter(Boolean);
+            if (cardLines.some(l => /^(已完成|完成|Completed)$/i.test(l))) return true;
+            return /(?:^|[\\s\\d])(?:已完成|Completed)(?:[\\s.,!]|$)|(?:^|[\\s\\d])完成(?:\\s*$)/i.test(flatText);
+          }
+          function hasPoints(el, flatText) {
+            const cardLines = (el.innerText || "").split("\\n").map(s => s.trim()).filter(Boolean);
+            if (cardLines.some(l => /^\\+?(?:5|10|15|20|30|40|50)$/.test(l))) return true;
+            return /\\+\\d+/.test(flatText);
+          }
+
+          // Prefer anchors inside the "Daily set / 每日活动" section container (supports new /rewards/checkuser? hrefs)
+          let scopeLinks = [];
+          const headings = Array.from(document.querySelectorAll("h1, h2, h3, h4, div, span"));
+          const dsHead = headings.find(h => /^(Daily\\s*set|每日活动|每日任务集)$/i.test((h.innerText || "").trim()) && h.children.length <= 2);
+          if (dsHead) {
+            let box = dsHead.parentElement;
+            for (let up = 0; up < 5 && box; up++) {
+              const aList = Array.from(box.querySelectorAll("a[href]")).filter(a => {
+                const href = a.getAttribute("href") || "";
+                return href.includes("bing.com") || href.includes("rewards.bing.com");
+              });
+              if (aList.length >= 2 && aList.length <= 6) {
+                scopeLinks = aList;
+                break;
+              }
+              box = box.parentElement;
+            }
+          }
+          const allLinks = scopeLinks.length ? scopeLinks : Array.from(document.querySelectorAll("a[href]"));
+          const seen = new Set();
           const res = [];
-          for (const a of Array.from(document.querySelectorAll("a"))) {
+          for (const a of allLinks) {
             const href = a.getAttribute("href") || "";
+            if (!href || seen.has(href)) continue;
             const txt = (a.innerText || "").replace(/\\s+/g, " ").trim();
-            if (!txt || /已完成|Completed/i.test(txt) || !/\\+\\d+/.test(txt)) continue;
-            if (href.includes("DailySet") || href.includes("RewardsDailyPoll") || href.includes("REWARDSQUIZ")) {
+            if (!txt || isCardDone(a, txt) || !hasPoints(a, txt)) continue;
+            const legacyMatch = href.includes("DailySet") || href.includes("RewardsDailyPoll") || href.includes("REWARDSQUIZ") || href.includes("PollScenario") || href.includes("/rewards/checkuser");
+            if (scopeLinks.length || legacyMatch) {
+              seen.add(href);
               res.push({text: txt.slice(0, 120), href});
             }
           }
@@ -749,8 +904,8 @@ def complete_dashboard_daily_set(mc: MCPClient, tid: str) -> tuple:
             manual.append({"reason": "accuracy_scored_quiz_requires_ai_reasoning", **card})
             continue
 
-        is_poll = "Poll" in href or "投票" in txt or "poll" in txt.lower()
-        is_quiz = "Quiz" in href or "QUIZ" in href or "问答" in txt or "测验" in txt
+        is_poll = "Poll" in href or "PollScenario" in href or "投票" in txt or "poll" in txt.lower()
+        is_quiz = "Quiz" in href or "QUIZ" in href or "quiz" in href.lower() or "问答" in txt or "测验" in txt or "quiz" in txt.lower()
 
         # Always click from dashboard first so Rewards registers card activation
         mc.cdp(tid, "Page.navigate", {"url": "https://rewards.bing.com/dashboard"})
@@ -1139,8 +1294,23 @@ def run_edge_all(mc: MCPClient, args) -> dict:
     elif cur is not None and cur >= cap:
         report["search_status"] = "already_completed"
 
-    # Leave earn page cleanly open with latest state
+    # Leave earn page cleanly open with latest state (debounce transient 0/40 SPA reset read)
     after = mid
+    if (
+        str(after.get("exploreProgress") or "").startswith("0/")
+        and (
+            (before.get("exploreProgress") and not str(before.get("exploreProgress")).startswith("0/"))
+            or (after.get("availablePoints") and before.get("availablePoints") and after.get("availablePoints") != before.get("availablePoints"))
+        )
+    ):
+        time.sleep(2.0)
+        recheck = parse_earn_snapshot(mc, tid, open_modal=False)
+        if recheck.get("exploreProgress") and not str(recheck.get("exploreProgress")).startswith("0/"):
+            after["exploreProgress"] = recheck["exploreProgress"]
+            if recheck.get("availablePoints"):
+                after["availablePoints"] = recheck["availablePoints"]
+            if recheck.get("dailyProgress"):
+                after["dailyProgress"] = recheck["dailyProgress"]
     report["after"] = {
         "availablePoints": after["availablePoints"],
         "todayPoints": after["todayPoints"],

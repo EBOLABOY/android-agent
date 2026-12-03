@@ -34,6 +34,7 @@ type fakeBackend struct {
 	lastDeepLink     [2]string
 	lastNotif        [3]string
 	lastStoppedPkg   string
+	lastLaunchedPkg  string
 	lastDisplayID    int
 	vdisp            backend.VirtualDisplayInfo
 	doubleTaps       int
@@ -201,9 +202,10 @@ func (f *fakeBackend) ForegroundAppOnDisplay(_ context.Context, displayID int) (
 	}
 	return backend.ForegroundInfo{Package: "com.microsoft.emmx", Activity: ".Main"}, nil
 }
-func (f *fakeBackend) LaunchAppOnDisplay(_ context.Context, _ string, displayID int) error {
+func (f *fakeBackend) LaunchAppOnDisplay(_ context.Context, pkg string, displayID int) error {
 	f.mu.Lock()
 	f.lastDisplayID = displayID
+	f.lastLaunchedPkg = pkg
 	f.mu.Unlock()
 	return nil
 }
@@ -814,5 +816,43 @@ func TestHostAndOriginProtection(t *testing.T) {
 	_ = resp2.Body.Close()
 	if resp2.StatusCode != http.StatusForbidden {
 		t.Fatalf("expected 403 for cross-origin header, got %d", resp2.StatusCode)
+	}
+}
+
+func TestVirtualDisplayCDPAutoThaw(t *testing.T) {
+	srv, be, _, _ := newTestServer(t)
+	frozenErr := fmt.Errorf("%w: @webview_devtools_remote_999999 (pid=999999)", cdp.ErrTargetFrozen)
+
+	// 1. No active VirtualDisplay -> must NOT call LaunchAppOnDisplay
+	if srv.tryThawCDPOnVirtualDisplay(context.Background(), "com.microsoft.bing", frozenErr) {
+		t.Fatalf("expected no thaw when virtual display is inactive")
+	}
+	if be.lastLaunchedPkg != "" {
+		t.Fatalf("expected no launch when virtual display is inactive, got %q", be.lastLaunchedPkg)
+	}
+
+	// 2. Active VirtualDisplay + guarded package -> must NOT thaw
+	if _, err := be.CreateVirtualDisplay(context.Background(), 720, 1600, 300); err != nil {
+		t.Fatalf("CreateVirtualDisplay failed: %v", err)
+	}
+	if srv.tryThawCDPOnVirtualDisplay(context.Background(), "com.android.bankabc", frozenErr) {
+		t.Fatalf("expected guarded package not to be auto-thawed")
+	}
+
+	// 3. Active VirtualDisplay + normal package -> thaws strictly via LaunchAppOnDisplay(pkg, vd.DisplayID)
+	if !srv.tryThawCDPOnVirtualDisplay(context.Background(), "com.microsoft.bing", frozenErr) {
+		t.Fatalf("expected virtual display auto-thaw to succeed for com.microsoft.bing")
+	}
+	if be.lastLaunchedPkg != "com.microsoft.bing" || be.lastDisplayID != 5 {
+		t.Fatalf("expected LaunchAppOnDisplay(com.microsoft.bing, 5), got (%q, %d)", be.lastLaunchedPkg, be.lastDisplayID)
+	}
+
+	// 4. Non-frozen error -> must NOT thaw
+	be.lastLaunchedPkg = ""
+	if srv.tryThawCDPOnVirtualDisplay(context.Background(), "com.microsoft.bing", cdp.ErrUnavailable) {
+		t.Fatalf("expected non-frozen error not to trigger thaw")
+	}
+	if pid := cdp.ExtractFrozenPID(frozenErr); pid != 999999 {
+		t.Fatalf("expected ExtractFrozenPID=999999, got %d", pid)
 	}
 }

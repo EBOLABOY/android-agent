@@ -1,18 +1,18 @@
 ---
 name: xiaomi13-android-ops
 description: >-
-  小米 13 无头 Android 远程控制脚手架（v1.4.1）、隐藏离屏虚拟屏、内核 eBPF TLS 明文抓包与 LSPosed 声明式逆向/调优操作技能。
+  小米 13 无头 Android 远程控制脚手架（v1.4.2）、隐藏离屏虚拟屏、内核 eBPF TLS 明文抓包与 LSPosed 声明式逆向/调优操作技能。
   当用户要求操控小米 13 手机、在虚拟屏后台静默跑任务、抓包分析某 App 联网 API 接口、反编译 APK 或用 LSPosed 隐藏广告/追踪方法/开启 WebView 调试时激活此技能。
   整合 xiaomi13 MCP Server（31 个原子原语，127.0.0.1:8765）、VirtualDisplay（balanced/eco/hd 三档）、eCapture v2.12.0 零证书内核抓包（phone_net_capture）与 tweakctl + jadx + D8 逆向套件。
 ---
 
-# 小米 13 Android 控制、离屏虚拟屏、eBPF 抓包与逆向技能（`v1.4.1`）
+# 小米 13 Android 控制、离屏虚拟屏、eBPF 抓包与逆向技能（`v1.4.2`）
 
 本技能定义操作小米 13（`fuxi`，HyperOS 3 / Android 16 / KernelSU 3.3.1，单模块 `/data/adb/modules/android_agent`）的标准工程工作流，遵循**远程大脑 + 手机端极简原子原语**架构。
 
 ## 架构与连接信息
 
-- **MCP Server**：`xiaomi13`（已全局注册至 Antigravity / Codex CLI / Claude Code，桥接脚本 `/usr/local/bin/xiaomi13-mcp-bridge`），底层经 `phone-agent-tunnel.service` 隧道连接手机 `127.0.0.1:8765/mcp`（Bearer Token 存于 `/root/.config/android-scaffold/token`，`0600`，严禁打印）。
+- **MCP Server**：`xiaomi13`（已全局注册至 Antigravity / Codex CLI / Claude Code，桥接脚本 `/usr/local/bin/xiaomi13-mcp-bridge`），底层经 `phone-agent-tunnel.service` 隧道连接手机 `127.0.0.1:8765/mcp`（Bearer Token 存于 `/root/.config/android-scaffold/token`，`0600`，严禁打印）。`v1.4.2` 起在活跃虚拟屏上遇 HyperOS Greezer 冻结 CDP 目标时，自动通过 `am start --display <vd>` 触发系统正常解冻并重试（不直接改写 `cgroup.freeze`，不触碰主屏与受保护应用）。
 - **独立双守护进程**：
   - `bin/agentd`（`127.0.0.1:8765`）：MCP 控制脚手架，受 Guard 风控自动暂停保护。
   - `bin/ksu-sshd`（`:2222`）：仅公钥认证 SSH/SFTP + loopback 转发，与 `agentd` 完全故障隔离；通过 `ssh phone`（局域网）或 `ssh phone-ts`（Tailscale）访问。

@@ -28,7 +28,7 @@ import (
 
 const (
 	ServerName          = "android-scaffold"
-	ServerVersion       = "1.4.1"
+	ServerVersion       = "1.4.2"
 	DefaultProtoVersion = "2025-03-26"
 	mcpSessionTTL       = 2 * time.Hour
 
@@ -1283,21 +1283,19 @@ func (s *Server) callTool(ctx context.Context, name string, args map[string]any)
 		return textJSONResult(client.Probe(ctx), false)
 
 	case "cdp_list_targets":
-		client, err := s.cdp.ForSocket(getString(args, "socket", ""))
+		selector := getString(args, "socket", "")
+		client, targets, err := s.cdpListTargetsWithVDThaw(ctx, selector)
 		if err != nil {
-			return textJSONResult(map[string]any{
-				"available": false,
-				"socket":    getString(args, "socket", s.cdp.SocketDisplay()),
-				"targets":   []any{},
-				"message":   err.Error(),
-			}, false)
-		}
-		targets, err := client.ListTargets(ctx)
-		if err != nil {
-			if errors.Is(err, cdp.ErrUnavailable) {
+			sockDisp := selector
+			if client != nil {
+				sockDisp = client.SocketDisplay()
+			} else if sockDisp == "" {
+				sockDisp = s.cdp.SocketDisplay()
+			}
+			if errors.Is(err, cdp.ErrUnavailable) || errors.Is(err, cdp.ErrTargetFrozen) {
 				return textJSONResult(map[string]any{
 					"available": false,
-					"socket":    client.SocketDisplay(),
+					"socket":    sockDisp,
 					"targets":   []any{},
 					"message":   err.Error(),
 				}, false)
@@ -1311,26 +1309,25 @@ func (s *Server) callTool(ctx context.Context, name string, args map[string]any)
 		}, false)
 
 	case "cdp_command":
-		client, err := s.cdp.ForSocket(getString(args, "socket", ""))
-		if err != nil {
-			return textJSONResult(map[string]any{
-				"available": false,
-				"socket":    getString(args, "socket", s.cdp.SocketDisplay()),
-				"message":   err.Error(),
-			}, true)
-		}
+		selector := getString(args, "socket", "")
 		targetID := getString(args, "target_id", "")
 		method := getString(args, "method", "")
 		var params map[string]any
 		if rawParams, ok := args["params"].(map[string]any); ok {
 			params = rawParams
 		}
-		res, err := client.SendCommand(ctx, targetID, method, params)
+		client, res, err := s.cdpSendCommandWithVDThaw(ctx, selector, targetID, method, params)
 		if err != nil {
-			if errors.Is(err, cdp.ErrUnavailable) {
+			sockDisp := selector
+			if client != nil {
+				sockDisp = client.SocketDisplay()
+			} else if sockDisp == "" {
+				sockDisp = s.cdp.SocketDisplay()
+			}
+			if errors.Is(err, cdp.ErrUnavailable) || errors.Is(err, cdp.ErrTargetFrozen) {
 				return textJSONResult(map[string]any{
 					"available": false,
-					"socket":    client.SocketDisplay(),
+					"socket":    sockDisp,
 					"message":   err.Error(),
 				}, true)
 			}
@@ -1365,6 +1362,111 @@ func (s *Server) isGuardedPackage(pkg string) bool {
 		}
 	}
 	return false
+}
+
+func (s *Server) resolveFrozenCDPPackage(selector string, pid int) string {
+	if pid > 0 {
+		if proc := strings.TrimSpace(cdp.ProcessNameForPID(pid)); proc != "" {
+			if idx := strings.IndexByte(proc, ':'); idx > 0 {
+				proc = proc[:idx]
+			}
+			if strings.Contains(proc, ".") {
+				return proc
+			}
+		}
+	}
+	sel := strings.TrimPrefix(strings.TrimSpace(selector), "@")
+	if sel != "" && strings.Contains(sel, ".") && !strings.Contains(sel, "devtools_remote") {
+		return sel
+	}
+	return ""
+}
+
+// tryThawCDPOnVirtualDisplay wakes a cgroup-frozen target app strictly via
+// `am start --display <vd>` when an offscreen VirtualDisplay is active.
+// It never writes cgroup.freeze directly so HyperOS GreezeManager state stays consistent.
+func (s *Server) tryThawCDPOnVirtualDisplay(ctx context.Context, selector string, err error) bool {
+	if err == nil || !errors.Is(err, cdp.ErrTargetFrozen) {
+		return false
+	}
+	if blocked, _ := s.guard.IsActionBlocked(); blocked {
+		return false
+	}
+	vd := s.backend.VirtualDisplayStatus()
+	if !vd.Active || vd.DisplayID <= 0 {
+		return false
+	}
+	pid := cdp.ExtractFrozenPID(err)
+	pkg := s.resolveFrozenCDPPackage(selector, pid)
+	if pkg == "" || s.isGuardedPackage(pkg) {
+		return false
+	}
+	if launchErr := s.backend.LaunchAppOnDisplay(ctx, pkg, vd.DisplayID); launchErr != nil {
+		s.logger("cdp: virtual display auto-thaw failed for %s (pid=%d, d=%d): %v", pkg, pid, vd.DisplayID, launchErr)
+		return false
+	}
+	if pid > 0 {
+		for i := 0; i < 10; i++ {
+			if !cdp.IsPIDFrozen(pid) {
+				break
+			}
+			select {
+			case <-ctx.Done():
+				return false
+			case <-time.After(150 * time.Millisecond):
+			}
+		}
+	} else {
+		select {
+		case <-ctx.Done():
+			return false
+		case <-time.After(350 * time.Millisecond):
+		}
+	}
+	s.logger("cdp: auto-thawed %s (pid=%d) on virtual display %d via am start", pkg, pid, vd.DisplayID)
+	return true
+}
+
+func (s *Server) cdpListTargetsWithVDThaw(ctx context.Context, selector string) (*cdp.Client, []cdp.Target, error) {
+	for attempt := 0; attempt < 2; attempt++ {
+		client, err := s.cdp.ForSocket(selector)
+		if err != nil {
+			if attempt == 0 && s.tryThawCDPOnVirtualDisplay(ctx, selector, err) {
+				continue
+			}
+			return nil, nil, err
+		}
+		targets, err := client.ListTargets(ctx)
+		if err != nil {
+			if attempt == 0 && s.tryThawCDPOnVirtualDisplay(ctx, selector, err) {
+				continue
+			}
+			return client, nil, err
+		}
+		return client, targets, nil
+	}
+	return nil, nil, cdp.ErrTargetFrozen
+}
+
+func (s *Server) cdpSendCommandWithVDThaw(ctx context.Context, selector, targetID, method string, params map[string]any) (*cdp.Client, json.RawMessage, error) {
+	for attempt := 0; attempt < 2; attempt++ {
+		client, err := s.cdp.ForSocket(selector)
+		if err != nil {
+			if attempt == 0 && s.tryThawCDPOnVirtualDisplay(ctx, selector, err) {
+				continue
+			}
+			return nil, nil, err
+		}
+		res, err := client.SendCommand(ctx, targetID, method, params)
+		if err != nil {
+			if attempt == 0 && s.tryThawCDPOnVirtualDisplay(ctx, selector, err) {
+				continue
+			}
+			return client, nil, err
+		}
+		return client, res, nil
+	}
+	return nil, nil, cdp.ErrTargetFrozen
 }
 
 func (s *Server) resolveCoords(ctx context.Context, displayID, x, y int, space string, imageWidth int) (int, int, error) {
