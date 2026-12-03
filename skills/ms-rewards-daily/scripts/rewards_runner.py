@@ -159,7 +159,7 @@ EXPLORE_TOPIC_RULES = [
 ]
 
 EXPLORE_BOILERPLATE_RE = re.compile(
-    r"在(?:必应|Bing)上?(?:搜索|浏览|探索)|"
+    r"在\s*(?:必应|Bing)\s*上?\s*(?:搜索|浏览|探索)|"
     r"查看|找到|寻找|比较|了解|探索|发现|预订|选购|有关|关于|最新的|最佳|最优|价格最优|最适合(?:您|你)(?:需求)?的|以找到|立即|更多|选项|"
     r"已激活|已完成|明天解锁|\+\d+|"
     r"explore\s+on\s+bing|search\s+on\s+bing|search\s+bing\s+for|find\s+out\s+about|learn\s+(?:more\s+)?about|"
