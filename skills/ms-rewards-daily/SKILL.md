@@ -76,7 +76,7 @@ python3 /root/android-agent/scripts/daily_all.py
 
 | 积分来源 | 页面路径 | 典型分值与规则 | 脚本自动处理方式 |
 | --- | --- | --- | --- |
-| **① Ready to claim 奖励** | `/dashboard`（或 `/earn`） | 如 `+5`（签到/活动待认领奖励） | 同时兼容英文 `Ready to claim / Claim` 与 Edge 自动翻译 `准备认领 / 认领 / 主张`；数值为 `0` 时自动跳过；点击后等待并复查数值归零。 |
+| **① Ready to claim 奖励** | `/dashboard`（或 `/earn`） | 如 `+5`（签到/活动待认领奖励） | 同时兼容英文 `Ready to claim / Claim points` 与 Edge 自动翻译 `准备认领 / 认领 / 主张 / 申报积分`；使用 React Aria 兼容的真实 CDP 坐标点击弹窗按钮，数值为 `0` 时自动跳过，领完自动复查归零。 |
 | **② Keep earning 额外卡片** | `/earn` | 点击卡（如 `Kelp guardians +10`、`Mangrove magic +10`）；拼图卡（如 `Mid-week puzzle +5`，`/spotlight/imagepuzzle`） | 仅筛选未完成锚点，按精确 `href` 优先匹配（不受页面自动翻译影响），打开并停留 5.5 秒入账；拼图卡无答错惩罚，打开复查后若仍未入账则归入 `interactive_tasks`（`image_puzzle_requires_manual_solve`），提示人工滑动完成拼图。 |
 | **③ 月度积分打孔卡 Quests** | `/earn/quest/...` | 如 `December trends to explore`（`+50`，共 5 步，每步间隔 24 小时解锁） | 自动识别带 `+N` 积分奖励的打孔卡，推进当日已解锁步骤并复查进度（`2/5 -> 3/5`）；自动跳过第三方促销/纯抽奖任务（`Spotify`、`Discord Nitro`、`Sea of Thieves`、`Explore with Bing` 抽奖）。 |
 

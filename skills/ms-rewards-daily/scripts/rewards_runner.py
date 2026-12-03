@@ -1399,6 +1399,9 @@ def complete_earn_quests(mc: MCPClient, tid: str) -> dict:
             ) or ""
             if after_info:
                 after_status = after_info
+        b_frac = re.search(r"\d+\s*/\s*\d+", before_status or "")
+        a_frac = re.search(r"\d+\s*/\s*\d+", after_status or "")
+        progressed = bool(b_frac and a_frac and b_frac.group(0).replace(" ", "") != a_frac.group(0).replace(" ", ""))
         details.append(
             {
                 "url": q_url,
@@ -1406,7 +1409,7 @@ def complete_earn_quests(mc: MCPClient, tid: str) -> dict:
                 "before_status": before_status,
                 "after_status": after_status,
                 "clicked": q_clicks,
-                "note": "advanced" if (after_status and before_status and after_status != before_status) else ("cooldown_24h_or_locked" if not q_clicks else "clicked_check_24h_cooldown"),
+                "note": "advanced" if progressed else ("cooldown_24h_or_locked" if not q_clicks else "clicked_check_24h_cooldown"),
             }
         )
     return {
@@ -1477,123 +1480,96 @@ def claim_dashboard_bonus(mc: MCPClient, tid: str) -> dict:
                 "claimed_button": "",
             }
 
-        opened = mc.eval_js(
-            tid,
-            r"""
-            (() => {
-              const re = /ready\s*to\s*claim|可领取|准备领取|准备认领|领取奖励|claim\s*bonus/i;
-              for (const el of Array.from(document.querySelectorAll("button, a, [role=button]"))) {
-                const r = el.getBoundingClientRect();
-                if (r.width <= 0 || r.height <= 0) continue;
-                if (el.getAttribute("aria-disabled") === "true" || el.disabled) continue;
-                const txt = ((el.innerText || "") + " " + (el.getAttribute("aria-label") || "")).replace(/\s+/g, " ").trim();
-                if (re.test(txt)) {
-                  el.scrollIntoView({block: "center"});
-                  const nr = el.getBoundingClientRect();
-                  el.click();
-                  return {ok: true, rect: {x: nr.left, y: nr.top, w: nr.width, h: nr.height}};
-                }
-              }
-              return {ok: false};
-            })()
-            """,
-        ) or {}
-        if not opened.get("ok"):
-            continue
-        time.sleep(2.0)
-
-        claim_pick = mc.eval_js(
-            tid,
-            r"""
-            (() => {
-              const containers = Array.from(document.querySelectorAll("[role=dialog], [aria-modal=true], aside, section, main"));
-              const root = containers.length ? containers : [document.body];
-              const exactRe = /^(claim(\s*(now|bonus|points|all|\d+))?|领取|立即领取|领取积分|领取奖励|认领|立即认领|主张)$/i;
-              const looseRe = /claim|领取|认领|主张/i;
-              const skipRe = /ready\s*to\s*claim|可领取|准备领取|准备认领|close|关闭|dismiss|account|账户|redeem|兑换/i;
-              let fallback = null;
-              for (const box of root) {
-                for (const el of Array.from(box.querySelectorAll("button, a[role=button], [role=button]"))) {
-                  const r = el.getBoundingClientRect();
-                  if (r.width <= 0 || r.height <= 0) continue;
-                  if (el.getAttribute("aria-disabled") === "true" || el.disabled) continue;
-                  const txt = ((el.innerText || "") + " " + (el.getAttribute("aria-label") || "")).replace(/\s+/g, " ").trim();
-                  if (!txt || skipRe.test(txt)) continue;
-                  if (exactRe.test(txt)) {
-                    el.scrollIntoView({block: "center"});
-                    const nr = el.getBoundingClientRect();
-                    el.click();
-                    return {clicked: true, text: txt, rect: {x: nr.left, y: nr.top, w: nr.width, h: nr.height}};
-                  }
-                  if (!fallback && looseRe.test(txt)) fallback = el;
-                }
-              }
-              if (fallback) {
-                fallback.scrollIntoView({block: "center"});
-                const nr = fallback.getBoundingClientRect();
-                const txt = ((fallback.innerText || "") + " " + (fallback.getAttribute("aria-label") || "")).replace(/\s+/g, " ").trim();
-                fallback.click();
-                return {clicked: true, text: txt, rect: {x: nr.left, y: nr.top, w: nr.width, h: nr.height}};
-              }
-              return {clicked: false, text: "", rect: null};
-            })()
-            """,
-        ) or {}
-
-        # If a dialog didn't show a claim button, retry opening with real CDP mouse click once
-        if not claim_pick.get("clicked") and opened.get("rect"):
-            cdp_click_rect(mc, tid, opened["rect"])
-            time.sleep(2.0)
-            claim_pick = mc.eval_js(
+        # Click trigger via React Aria-safe CDP pointer click (plus JS click fallback)
+        if before.get("rect"):
+            cdp_click_rect(mc, tid, before["rect"])
+        else:
+            mc.eval_js(
                 tid,
                 r"""
                 (() => {
-                  const containers = Array.from(document.querySelectorAll("[role=dialog], [aria-modal=true], aside, section, main"));
-                  const root = containers.length ? containers : [document.body];
-                  const exactRe = /^(claim(\s*(now|bonus|points|all|\d+))?|领取|立即领取|领取积分|领取奖励|认领|立即认领|主张)$/i;
-                  const looseRe = /claim|领取|认领|主张/i;
-                  const skipRe = /ready\s*to\s*claim|可领取|准备领取|准备认领|close|关闭|dismiss|account|账户|redeem|兑换/i;
-                  let fallback = null;
-                  for (const box of root) {
-                    for (const el of Array.from(box.querySelectorAll("button, a[role=button], [role=button]"))) {
-                      const r = el.getBoundingClientRect();
-                      if (r.width <= 0 || r.height <= 0) continue;
-                      if (el.getAttribute("aria-disabled") === "true" || el.disabled) continue;
-                      const txt = ((el.innerText || "") + " " + (el.getAttribute("aria-label") || "")).replace(/\s+/g, " ").trim();
-                      if (!txt || skipRe.test(txt)) continue;
-                      if (exactRe.test(txt)) {
-                        el.scrollIntoView({block: "center"});
-                        const nr = el.getBoundingClientRect();
-                        el.click();
-                        return {clicked: true, text: txt, rect: {x: nr.left, y: nr.top, w: nr.width, h: nr.height}};
-                      }
-                      if (!fallback && looseRe.test(txt)) fallback = el;
+                  const re = /ready\s*to\s*claim|可领取|准备领取|准备认领|领取奖励|claim\s*bonus/i;
+                  for (const el of Array.from(document.querySelectorAll("button, a, [role=button]"))) {
+                    const r = el.getBoundingClientRect();
+                    if (r.width <= 0 || r.height <= 0) continue;
+                    if (el.getAttribute("aria-disabled") === "true" || el.disabled) continue;
+                    const txt = ((el.innerText || "") + " " + (el.getAttribute("aria-label") || "")).replace(/\s+/g, " ").trim();
+                    if (re.test(txt)) {
+                      el.scrollIntoView({block: "center"});
+                      el.click();
+                      return true;
                     }
                   }
-                  if (fallback) {
-                    fallback.scrollIntoView({block: "center"});
-                    const nr = fallback.getBoundingClientRect();
-                    const txt = ((fallback.innerText || "") + " " + (fallback.getAttribute("aria-label") || "")).replace(/\s+/g, " ").trim();
-                    fallback.click();
-                    return {clicked: true, text: txt, rect: {x: nr.left, y: nr.top, w: nr.width, h: nr.height}};
-                  }
-                  return {clicked: false, text: "", rect: null};
+                  return false;
                 })()
                 """,
-            ) or {}
+            )
+        time.sleep(2.2)
 
-        if claim_pick.get("clicked"):
-            time.sleep(2.2)
+        find_claim_btn_js = r"""
+        (() => {
+          const modalContainers = Array.from(document.querySelectorAll("[role=dialog], [aria-modal=true]"));
+          const fallbackContainers = Array.from(document.querySelectorAll("aside, section, main"));
+          const roots = modalContainers.length ? modalContainers : (fallbackContainers.length ? fallbackContainers : [document.body]);
+          const exactRe = /^(claim(\s*(now|bonus|points|all|\d+))?|领取|立即领取|领取积分|领取奖励|认领|立即认领|主张|申报积分|立即申报)$/i;
+          const looseRe = /claim|领取|认领|主张|申报积分|申报/i;
+          const skipRe = /ready\s*to\s*claim|可领取|准备领取|准备认领|close|关闭|dismiss|account|账户|redeem|兑换|运作方式|how\s*it\s*works|赚取更多|earn\s*more/i;
+          let fallback = null;
+          for (const box of roots) {
+            for (const el of Array.from(box.querySelectorAll("button, a[role=button], [role=button]"))) {
+              const r = el.getBoundingClientRect();
+              if (r.width <= 0 || r.height <= 0) continue;
+              if (el.getAttribute("aria-disabled") === "true" || el.disabled) continue;
+              const txt = ((el.innerText || "") + " " + (el.getAttribute("aria-label") || "")).replace(/\s+/g, " ").trim();
+              if (!txt || skipRe.test(txt)) continue;
+              if (exactRe.test(txt)) {
+                el.scrollIntoView({block: "center"});
+                const nr = el.getBoundingClientRect();
+                return {found: true, text: txt, rect: {x: nr.left, y: nr.top, w: nr.width, h: nr.height}};
+              }
+              if (!fallback && looseRe.test(txt)) fallback = el;
+            }
+          }
+          if (fallback) {
+            fallback.scrollIntoView({block: "center"});
+            const nr = fallback.getBoundingClientRect();
+            const txt = ((fallback.innerText || "") + " " + (fallback.getAttribute("aria-label") || "")).replace(/\s+/g, " ").trim();
+            return {found: true, text: txt, rect: {x: nr.left, y: nr.top, w: nr.width, h: nr.height}};
+          }
+          return {found: false, text: "", rect: null};
+        })()
+        """
+        claim_pick = mc.eval_js(tid, find_claim_btn_js) or {}
+
+        if claim_pick.get("found") and claim_pick.get("rect"):
+            # React Aria buttons inside the claim dialog respond reliably to real CDP mouse events
+            cdp_click_rect(mc, tid, claim_pick["rect"])
+            time.sleep(2.5)
             after = read_dashboard_ready_to_claim(mc, tid, page_url=page_url)
             after_pts = after.get("ready_points") if after.get("found") else 0
-            # If JS click didn't decrement ready_points, retry via real CDP mouse click
-            if ready_pts is not None and after_pts is not None and after_pts >= ready_pts and claim_pick.get("rect"):
-                cdp_click_rect(mc, tid, claim_pick["rect"])
+            # Fallback JS click if ready_points hasn't decremented yet
+            if ready_pts is not None and after_pts is not None and after_pts >= ready_pts:
+                mc.eval_js(
+                    tid,
+                    f"""
+                    (() => {{
+                      const want = {json.dumps(claim_pick["text"])};
+                      for (const el of Array.from(document.querySelectorAll("[role=dialog] button, [aria-modal=true] button, button"))) {{
+                        const txt = ((el.innerText || "") + " " + (el.getAttribute("aria-label") || "")).replace(/\\s+/g, " ").trim();
+                        if (txt === want && !el.disabled && el.getAttribute("aria-disabled") !== "true") {{
+                          el.click();
+                          return true;
+                        }}
+                      }}
+                      return false;
+                    }})()
+                    """,
+                )
                 time.sleep(2.2)
                 after = read_dashboard_ready_to_claim(mc, tid, page_url=page_url)
                 after_pts = after.get("ready_points") if after.get("found") else 0
             return {
-                "status": "claimed",
+                "status": "claimed" if (after_pts is None or (ready_pts is not None and after_pts < ready_pts)) else "clicked_unverified",
                 "page_url": page_url,
                 "before_ready": ready_pts,
                 "after_ready": after_pts,
