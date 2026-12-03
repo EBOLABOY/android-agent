@@ -14,7 +14,7 @@ is_pid_matching() {
   tr '\0' ' ' < "/proc/$_pid/cmdline" 2>/dev/null | grep -qE "$_pat"
 }
 
-for pf in "$RUN_DIR/watchdog.pid" "/dev/android_agent/watchdog.pid" "$DATA_DIR/watchdog.pid"; do
+for pf in "$RUN_DIR/watchdog.pid" "$RUN_DIR/sshd_watchdog.pid" "/dev/android_agent/watchdog.pid" "$DATA_DIR/watchdog.pid"; do
   if [ -f "$pf" ]; then
     PID="$(cat "$pf" 2>/dev/null)"
     if is_pid_matching "$PID" 'android_agent.*service\.sh'; then
@@ -33,6 +33,14 @@ for pf in "$RUN_DIR/agentd.pid" "/dev/android_agent/agentd.pid" "$DATA_DIR/agent
     rm -f "$pf"
   fi
 done
+
+if [ -f "$RUN_DIR/sshd.pid" ]; then
+  PID="$(cat "$RUN_DIR/sshd.pid" 2>/dev/null)"
+  if is_pid_matching "$PID" 'android_agent.*ksu-sshd|ksu-sshd.*android_agent'; then
+    kill "$PID" 2>/dev/null || true
+  fi
+  rm -f "$RUN_DIR/sshd.pid"
+fi
 
 rm -rf "$RUN_DIR" /dev/android_agent 2>/dev/null || true
 rm -rf /data/local/tmp/.ag_cache 2>/dev/null || true

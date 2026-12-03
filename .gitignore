@@ -1,8 +1,11 @@
 # Build outputs & local compiled binaries
 build/
+dist/
 lsposed-webview-debug/build/
 *.keystore
+*.zip
 ksu-module/bin/agentd
+ksu-module/bin/ksu-sshd
 
 # Runtime secrets, logs, and PID files
 config.json

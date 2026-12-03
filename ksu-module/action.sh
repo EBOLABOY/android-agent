@@ -1,36 +1,48 @@
 #!/system/bin/sh
+MODDIR="${0%/*}"
 DATA_DIR="/data/adb/android_agent"
 RUN_DIR="$DATA_DIR/run"
-DAEMON_PID="$RUN_DIR/agentd.pid"
+AGENT_PID="$RUN_DIR/agentd.pid"
+SSHD_PID="$RUN_DIR/sshd.pid"
 
-is_agentd_pid() {
+is_pid_matching() {
   _pid="$1"
+  _pat="$2"
   case "$_pid" in
     ''|*[!0-9]*) return 1 ;;
   esac
   [ -r "/proc/$_pid/cmdline" ] || return 1
   kill -0 "$_pid" 2>/dev/null || return 1
-  tr '\0' ' ' < "/proc/$_pid/cmdline" 2>/dev/null | grep -qE 'android_agent.*agentd|agentd.*android_agent'
+  tr '\0' ' ' < "/proc/$_pid/cmdline" 2>/dev/null | grep -qE "$_pat"
 }
 
-if [ -f "$DAEMON_PID" ]; then
-  PID="$(cat "$DAEMON_PID" 2>/dev/null)"
-  if is_agentd_pid "$PID"; then
-    echo "android_agent running (PID=$PID)"
-    echo "Config: $DATA_DIR/config.json"
-    echo "Log: $DATA_DIR/agentd.log"
-    exit 0
-  fi
-  rm -f "$DAEMON_PID"
+NEED_START=0
+
+if [ -f "$AGENT_PID" ] && is_pid_matching "$(cat "$AGENT_PID" 2>/dev/null)" 'android_agent.*agentd|agentd.*android_agent'; then
+  echo "agentd running (PID=$(cat "$AGENT_PID"))"
+else
+  echo "agentd is NOT running"
+  rm -f "$AGENT_PID"
+  NEED_START=1
 fi
 
-echo "android_agent is NOT running; starting via service.sh..."
-rm -f "$DATA_DIR/stop"
-sh "${0%/*}/service.sh"
-sleep 3
-if [ -f "$DAEMON_PID" ]; then
-  PID="$(cat "$DAEMON_PID" 2>/dev/null)"
-  if is_agentd_pid "$PID"; then
-    echo "started (PID=$PID)"
-  fi
+if [ -f "$SSHD_PID" ] && is_pid_matching "$(cat "$SSHD_PID" 2>/dev/null)" 'android_agent.*ksu-sshd|ksu-sshd.*android_agent'; then
+  echo "ksu-sshd running (PID=$(cat "$SSHD_PID"))"
+else
+  echo "ksu-sshd is NOT running"
+  rm -f "$SSHD_PID"
+  NEED_START=1
 fi
+
+if [ "$NEED_START" -eq 1 ]; then
+  echo "Starting stopped daemons via service.sh..."
+  rm -f "$DATA_DIR/stop" "$DATA_DIR/stop_agentd" "$DATA_DIR/stop_sshd"
+  sh "$MODDIR/service.sh"
+  sleep 3
+  [ -f "$AGENT_PID" ] && echo "agentd PID=$(cat "$AGENT_PID")"
+  [ -f "$SSHD_PID" ] && echo "ksu-sshd PID=$(cat "$SSHD_PID")"
+fi
+
+echo "Config: $DATA_DIR/config.json"
+echo "SSH dir: $DATA_DIR/ssh"
+echo "Logs: $DATA_DIR/agentd.log | $DATA_DIR/ssh/sshd.log"

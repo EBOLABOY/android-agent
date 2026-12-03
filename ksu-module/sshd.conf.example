@@ -1,0 +1,3 @@
+# Optional overrides for ksu-sshd (place at /data/adb/android_agent/ssh/sshd.conf)
+LISTEN_ADDR=":2222"
+ALLOW_CIDRS="127.0.0.1/8,::1/128,192.168.100.0/24,100.64.0.0/10,fd7a:115c:a1e0::/48"
