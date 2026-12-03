@@ -172,6 +172,15 @@ def resolve_token(adb_serial: str) -> str:
     if env_tok:
         return env_tok
 
+    tok_file = Path.home() / ".config" / "android-scaffold" / "token"
+    if tok_file.exists():
+        try:
+            tok = tok_file.read_text(encoding="utf-8").strip()
+            if tok:
+                return tok
+        except Exception:
+            pass
+
     mcp_cfg = Path.home() / ".gemini" / "config" / "mcp_config.json"
     if mcp_cfg.exists():
         try:
@@ -207,7 +216,11 @@ def resolve_token(adb_serial: str) -> str:
     return json.loads(out)["bearer_token"]
 
 
-def get_battery_level(adb_serial: str):
+def get_battery_level(adb_serial: str, status: dict = None):
+    if isinstance(status, dict):
+        bat = (status.get("device") or {}).get("battery_percent")
+        if isinstance(bat, (int, float)) and bat >= 0:
+            return int(bat)
     for cmd in (
         ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=3", "phone", "dumpsys battery | grep level"],
         ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=5", "phone-ts", "dumpsys battery | grep level"],
@@ -251,8 +264,46 @@ class MCPClient:
         self.sid = None
         self.rpc_id = 0
         self.display_id = int(display_id or 0)
+        self.coord_w = 720
+        self.coord_h = 1600
+        self.vd_preset = None
         self._launched_on_vd: set[str] = set()
         self._initialize()
+        if self.display_id > 0:
+            self._sync_coord_canvas_from_status()
+
+    def _set_coord_canvas(self, width: int, height: int):
+        w = int(width or 720)
+        h = int(height or 1600)
+        if w <= 720:
+            self.coord_w, self.coord_h = w, h
+        else:
+            self.coord_w = 720
+            self.coord_h = int(round(h * 720.0 / w))
+
+    def _sync_coord_canvas_from_status(self):
+        try:
+            st = self.call_json("phone_status")
+            vd = st.get("virtual_display") or {}
+            if vd.get("active") and int(vd.get("display_id") or 0) == self.display_id:
+                self._set_coord_canvas(vd.get("width", 720), vd.get("height", 1600))
+        except Exception:
+            pass
+
+    def scale_ref(self, x: int, y: int) -> tuple[int, int]:
+        """Scale 720x1600 reference coordinates to the active display's coord_space='image' canvas."""
+        sx = int(round(x * self.coord_w / 720.0))
+        sy = int(round(y * self.coord_h / 1600.0))
+        return max(1, min(self.coord_w - 1, sx)), max(1, min(self.coord_h - 1, sy))
+
+    def tap_ref(self, x: int, y: int):
+        sx, sy = self.scale_ref(x, y)
+        return self.call("phone_tap", {"x": sx, "y": sy, "coord_space": "image"})
+
+    def swipe_ref(self, x1: int, y1: int, x2: int, y2: int, duration_ms: int = 220):
+        sx1, sy1 = self.scale_ref(x1, y1)
+        sx2, sy2 = self.scale_ref(x2, y2)
+        return self.call("phone_swipe", {"x1": sx1, "y1": sy1, "x2": sx2, "y2": sy2, "duration_ms": duration_ms, "coord_space": "image"})
 
     @contextmanager
     def virtual_display(self, enabled: bool, preset: str = "balanced"):
@@ -264,12 +315,16 @@ class MCPClient:
         info = self.call_json("phone_vdisplay_create", {"preset": preset, "width": w, "height": h, "dpi": dpi})
         did = int(info["display_id"])
         self.display_id = did
+        self.vd_preset = preset
+        self._set_coord_canvas(info.get("width", w), info.get("height", h))
         self._launched_on_vd.clear()
-        print(f"[vdisplay] created hidden display_id={did} ({info.get('width')}x{info.get('height')} @ {info.get('dpi')}dpi)", file=sys.stderr, flush=True)
+        print(f"[vdisplay] created hidden display_id={did} ({info.get('width')}x{info.get('height')} @ {info.get('dpi')}dpi, preset={preset})", file=sys.stderr, flush=True)
         try:
             yield did
         finally:
             self.display_id = 0
+            self.vd_preset = None
+            self.coord_w, self.coord_h = 720, 1600
             self._launched_on_vd.clear()
             try:
                 self.call_json("phone_vdisplay_destroy")
@@ -523,13 +578,13 @@ def resolve_explore_url(href: str) -> str:
 
 
 def jitter_swipe(mc: MCPClient, x1: int, y1: int, x2: int, y2: int, duration_ms: int = 220):
-    """Execute a swipe with human-like ±18px / ±35ms jitter, keeping x inside safe middle band [140..440]."""
+    """Execute a swipe with human-like ±18px / ±35ms jitter in 720x1600 ref space, keeping x inside safe middle band [140..440]."""
     jx1 = max(140, min(440, x1 + random.randint(-18, 18)))
     jx2 = max(140, min(440, x2 + random.randint(-18, 18)))
     jy1 = max(180, min(1420, y1 + random.randint(-18, 18)))
     jy2 = max(150, min(1380, y2 + random.randint(-18, 18)))
     dur = max(90, duration_ms + random.randint(-35, 35))
-    return mc.call("phone_swipe", {"x1": jx1, "y1": jy1, "x2": jx2, "y2": jy2, "duration_ms": dur, "coord_space": "image"})
+    return mc.swipe_ref(jx1, jy1, jx2, jy2, duration_ms=dur)
 
 
 def clean_headline_to_query(text: str) -> str:
@@ -637,7 +692,7 @@ def daily_rotated_queries(count: int) -> list:
 def cmd_status(mc: MCPClient, args):
     st = mc.call_json("phone_status")
     out = {
-        "battery_percent": get_battery_level(args.adb),
+        "battery_percent": get_battery_level(args.adb, status=st),
         "phone_status": st,
     }
     if (st.get("guard") or {}).get("state") == "active" and (st.get("cdp") or {}).get("available"):
@@ -956,11 +1011,13 @@ def claim_dashboard_bonus(mc: MCPClient, tid: str) -> str:
     return "none_available"
 
 
-def cmd_edge_all(mc: MCPClient, args):
+def run_edge_all(mc: MCPClient, args) -> dict:
     st = require_guard_active(mc)
-    battery = get_battery_level(args.adb)
+    battery = get_battery_level(args.adb, status=st)
     tid = ensure_edge_target(mc)
     report = {
+        "display_id": mc.display_id,
+        "vd_preset": mc.vd_preset,
         "battery_percent": battery,
         "target_id": tid,
         "dashboard_daily_set": [],
@@ -983,8 +1040,7 @@ def cmd_edge_all(mc: MCPClient, args):
     }
     if before["hasCaptcha"] or before["needLogin"]:
         report["stopped_reason"] = "captcha_or_login_required"
-        print(json.dumps(report, ensure_ascii=False, indent=2))
-        return
+        return report
 
     # 0. Complete Dashboard Daily Set (3 cards: offer + mobile Shadow-DOM quiz + daily poll)
     ds_done, ds_manual = complete_dashboard_daily_set(mc, tid)
@@ -1092,14 +1148,33 @@ def cmd_edge_all(mc: MCPClient, args):
         "exploreProgress": after["exploreProgress"],
         "bingSearch": f"{after['bingSearchCurrent']}/{after['bingSearchCap']}",
     }
+    return report
+
+
+def cmd_edge_all(mc: MCPClient, args):
+    report = run_edge_all(mc, args)
     print(json.dumps(report, ensure_ascii=False, indent=2))
 
 
 def ensure_bing_app(mc: MCPClient):
+    cold_launch = mc.display_id > 0 and BING_PKG not in mc._launched_on_vd
     fg = mc.call_json("phone_foreground_app")
-    if fg.get("package") != "com.microsoft.bing":
-        mc.call("phone_launch_app", {"package": "com.microsoft.bing"})
-        time.sleep(2.2)
+    if cold_launch or fg.get("package") != BING_PKG:
+        mc.call("phone_launch_app", {"package": BING_PKG})
+        wait_limit = 6.0 if cold_launch else 2.6
+        deadline = time.monotonic() + wait_limit
+        time.sleep(1.8)
+        while time.monotonic() < deadline:
+            try:
+                cur_fg = mc.call_json("phone_foreground_app")
+                if cur_fg.get("package") == BING_PKG:
+                    tgts = find_bing_webview_targets(mc)
+                    if tgts["feed"] or tgts["rewards"]:
+                        time.sleep(0.5)
+                        return
+            except Exception:
+                pass
+            time.sleep(0.6)
 
 
 def find_bing_webview_targets(mc: MCPClient) -> dict:
@@ -1124,7 +1199,11 @@ def find_bing_webview_targets(mc: MCPClient) -> dict:
 
 
 def tap_ui_node_by_labels(mc: MCPClient, labels: list) -> bool:
-    """Use 4ms phone_ui_tree + phone_tap_node to tap a matching UI element before hardcoded coords."""
+    """Use 4ms phone_ui_tree + phone_tap_node to tap a matching UI element on Display #0.
+    Skipped on VirtualDisplay (display_id > 0) because UIAutomator/Accessibility targets Display #0.
+    """
+    if mc.display_id > 0:
+        return False
     try:
         tree = mc.call_json("phone_ui_tree", {})
         nodes = tree.get("nodes") or []
@@ -1150,17 +1229,34 @@ def tap_ui_node_by_labels(mc: MCPClient, labels: list) -> bool:
     return False
 
 
-def tap_bing_rewards_entry(mc: MCPClient):
-    """Open the Rewards entry on Bing Home via UI tree first, falling back to hardcoded coords."""
-    if tap_ui_node_by_labels(mc, ["Rewards", "Microsoft Rewards", "积分"]):
+def tap_bing_rewards_entry(mc: MCPClient, use_apps_fallback: bool = False):
+    """Open the Rewards entry on Bing Home via UI tree (Display #0) or scaled ref coords (VirtualDisplay)."""
+    if not use_apps_fallback and tap_ui_node_by_labels(mc, ["Rewards", "Microsoft Rewards", "积分"]):
+        return
+    if mc.display_id > 0:
+        # Reset any open web tab cleanly back to Bing Home via sapphire:// deeplink
+        try:
+            mc.call("phone_open_deeplink", {"uri": "sapphire://home", "package": BING_PKG})
+            time.sleep(1.5)
+        except Exception:
+            mc.tap_ref(86, 1545)
+            time.sleep(0.8)
+        if use_apps_fallback:
+            # Bottom-right Apps tab -> "今日积分 / Today's points" banner at top
+            mc.tap_ref(634, 1545)
+            time.sleep(1.2)
+            mc.tap_ref(420, 260)
+        else:
+            # Bing Home "Rewards" shortcut card sits at y≈65% (ref 165, 1040)
+            mc.tap_ref(165, 1040)
         return
     if not tap_ui_node_by_labels(mc, ["首页", "Home"]):
-        mc.call("phone_tap", {"x": 86, "y": 1515, "coord_space": "image"})
+        mc.tap_ref(86, 1545)
         time.sleep(0.6)
-        mc.call("phone_tap", {"x": 86, "y": 1515, "coord_space": "image"})
+        mc.tap_ref(86, 1545)
     time.sleep(0.8)
     if not tap_ui_node_by_labels(mc, ["Rewards", "Microsoft Rewards", "积分"]):
-        mc.call("phone_tap", {"x": 150, "y": 1270, "coord_space": "image"})
+        mc.tap_ref(165, 1040)
 
 
 def ensure_bing_rewards_webview(mc: MCPClient) -> str:
@@ -1169,20 +1265,27 @@ def ensure_bing_rewards_webview(mc: MCPClient) -> str:
     tgts = find_bing_webview_targets(mc)
     if tgts["rewards"]:
         return tgts["rewards"]
-    tap_bing_rewards_entry(mc)
+    tap_bing_rewards_entry(mc, use_apps_fallback=False)
     for _ in range(8):
-        time.sleep(0.6)
+        time.sleep(0.7)
         tgts = find_bing_webview_targets(mc)
         if tgts["rewards"]:
             return tgts["rewards"]
+    if mc.display_id > 0:
+        tap_bing_rewards_entry(mc, use_apps_fallback=True)
+        for _ in range(8):
+            time.sleep(0.7)
+            tgts = find_bing_webview_targets(mc)
+            if tgts["rewards"]:
+                return tgts["rewards"]
     return None
 
 
 def read_bing_rewards_dom(mc: MCPClient, r_tid: str, refresh: bool = True) -> dict:
     """Read live Bing Rewards miniapp points, check-in status, and Read-to-Earn progress in ~20ms (0 screenshots)."""
     if refresh:
-        # Left-side pull-to-refresh or reload clears any stale 1-day-old cache cleanly
-        mc.call("phone_swipe", {"x1": 260, "y1": 460, "x2": 260, "y2": 1150, "duration_ms": 220, "coord_space": "image"})
+        # Left-side pull-to-refresh clears any stale 1-day-old cache cleanly
+        mc.swipe_ref(260, 460, 260, 1150, duration_ms=220)
         time.sleep(2.2)
     return mc.eval_js(
         r_tid,
@@ -1221,22 +1324,24 @@ def open_bing_rewards_and_capture(mc: MCPClient, out_dir: Path, prefix: str) -> 
     ensure_bing_app(mc)
     tap_bing_rewards_entry(mc)
     time.sleep(2.5)
-    mc.call("phone_swipe", {"x1": 260, "y1": 460, "x2": 260, "y2": 1150, "duration_ms": 260, "coord_space": "image"})
+    mc.swipe_ref(260, 460, 260, 1150, duration_ms=260)
     time.sleep(2.8)
 
     p1 = out_dir / f"{prefix}_1.jpg"
     p2 = out_dir / f"{prefix}_2.jpg"
     mc.screenshot(p1)
-    mc.call("phone_swipe", {"x1": 260, "y1": 1200, "x2": 260, "y2": 500, "duration_ms": 300, "coord_space": "image"})
+    mc.swipe_ref(260, 1200, 260, 500, duration_ms=300)
     time.sleep(1.0)
     mc.screenshot(p2)
     return {"cdp_mode": False, "top_screenshot": str(p1), "lower_screenshot": str(p2)}
 
 
 def cmd_bing_check(mc: MCPClient, args):
-    require_guard_active(mc)
+    st = require_guard_active(mc)
     res = open_bing_rewards_and_capture(mc, Path(args.out_dir), "bing_check")
-    res["battery_percent"] = get_battery_level(args.adb)
+    res["display_id"] = mc.display_id
+    res["vd_preset"] = mc.vd_preset
+    res["battery_percent"] = get_battery_level(args.adb, status=st)
     print(json.dumps(res, ensure_ascii=False, indent=2))
 
 
@@ -1259,8 +1364,8 @@ def detect_checkin_day_x(img_path: Path) -> int:
     return 0
 
 
-def cmd_bing_checkin(mc: MCPClient, args):
-    require_guard_active(mc)
+def run_bing_checkin(mc: MCPClient, args) -> dict:
+    st = require_guard_active(mc)
     out_dir = Path(args.out_dir)
 
     # 0-screenshot CDP path if Bing Rewards WebView is active
@@ -1308,14 +1413,21 @@ def cmd_bing_checkin(mc: MCPClient, args):
         )
         time.sleep(2.0)
         dom_after = read_bing_rewards_dom(mc, r_tid, refresh=False)
-        print(json.dumps({"cdp_mode": True, "clicked": clicked, "before_points": dom_before.get("points"), "after": dom_after}, ensure_ascii=False, indent=2))
-        return
+        return {
+            "cdp_mode": True,
+            "display_id": mc.display_id,
+            "vd_preset": mc.vd_preset,
+            "clicked": clicked,
+            "before_points": dom_before.get("points"),
+            "after": dom_after,
+            "battery_percent": get_battery_level(args.adb, status=st),
+        }
 
     # Fallback: screenshot mode
     ensure_bing_app(mc)
     tap_bing_rewards_entry(mc)
     time.sleep(2.5)
-    mc.call("phone_swipe", {"x1": 260, "y1": 460, "x2": 260, "y2": 1150, "duration_ms": 260, "coord_space": "image"})
+    mc.swipe_ref(260, 460, 260, 1150, duration_ms=260)
     time.sleep(2.6)
 
     pre = out_dir / "bing_checkin_pre.jpg"
@@ -1326,16 +1438,28 @@ def cmd_bing_checkin(mc: MCPClient, args):
     else:
         day_x = detect_checkin_day_x(pre)
         if not day_x:
-            mc.call("phone_tap", {"x": 260, "y": 805, "coord_space": "image"})
+            mc.tap_ref(260, 805)
             time.sleep(1.0)
             mc.screenshot(pre)
             day_x = detect_checkin_day_x(pre) or 260
 
-    mc.call("phone_tap", {"x": day_x, "y": 916, "coord_space": "image"})
+    mc.tap_ref(day_x, 916)
     time.sleep(2.2)
     p = out_dir / "bing_checkin_after.jpg"
     mc.screenshot(p)
-    print(json.dumps({"cdp_mode": False, "screenshot": str(p), "tapped_x": day_x}, ensure_ascii=False, indent=2))
+    return {
+        "cdp_mode": False,
+        "display_id": mc.display_id,
+        "vd_preset": mc.vd_preset,
+        "screenshot": str(p),
+        "tapped_x": day_x,
+        "battery_percent": get_battery_level(args.adb, status=st),
+    }
+
+
+def cmd_bing_checkin(mc: MCPClient, args):
+    res = run_bing_checkin(mc, args)
+    print(json.dumps(res, ensure_ascii=False, indent=2))
 
 
 def scroll_article_to_bottom(mc: MCPClient, flings: int = 3):
@@ -1517,61 +1641,66 @@ def read_bing_via_cdp(mc: MCPClient, feed_tid: str, count: int, flings: int) -> 
     return {"read_ok": len(read_titles), "read_titles": read_titles, "external_skips": external_skips}
 
 
-def cmd_bing_read(mc: MCPClient, args):
-    require_guard_active(mc)
+def run_bing_read(mc: MCPClient, args, count: int = None, skip: int = None, flings: int = None) -> dict:
+    st = require_guard_active(mc)
     out_dir = Path(args.out_dir)
+    read_count = int(count if count is not None else getattr(args, "count", 10))
+    read_skip = int(skip if skip is not None else getattr(args, "skip", 0))
+    read_flings = int(flings if flings is not None else getattr(args, "flings", 3))
+
     ensure_bing_app(mc)
     # Jump cleanly to Bing Home top and swipe once into news feed
-    mc.call("phone_tap", {"x": 86, "y": 1515, "coord_space": "image"})
+    if mc.display_id > 0:
+        try:
+            mc.call("phone_open_deeplink", {"uri": "sapphire://home", "package": BING_PKG})
+            time.sleep(1.5)
+        except Exception:
+            pass
+    mc.tap_ref(86, 1545)
     time.sleep(0.7)
-    mc.call("phone_tap", {"x": 86, "y": 1515, "coord_space": "image"})
+    mc.tap_ref(86, 1545)
     time.sleep(0.9)
-    mc.call("phone_swipe", {"x1": 260, "y1": 1350, "x2": 260, "y2": 320, "duration_ms": 220, "coord_space": "image"})
+    mc.swipe_ref(260, 1350, 260, 320, duration_ms=220)
     time.sleep(0.8)
 
-    for _ in range(args.skip):
-        mc.call("phone_swipe", {"x1": 260, "y1": 1350, "x2": 260, "y2": 280, "duration_ms": 190, "coord_space": "image"})
+    for _ in range(read_skip):
+        mc.swipe_ref(260, 1350, 260, 280, duration_ms=190)
         time.sleep(0.4)
 
     tgts = find_bing_webview_targets(mc)
     if tgts["feed"]:
-        res = read_bing_via_cdp(mc, tgts["feed"], count=args.count, flings=args.flings)
+        res = read_bing_via_cdp(mc, tgts["feed"], count=read_count, flings=read_flings)
         after = open_bing_rewards_and_capture(mc, out_dir, "bing_read_after")
-        print(
-            json.dumps(
-                {
-                    "cdp_mode": True,
-                    "attempted": args.count,
-                    "read_ok": res["read_ok"],
-                    "external_skips": res["external_skips"],
-                    "read_titles": res["read_titles"][:12],
-                    "battery_percent": get_battery_level(args.adb),
-                    "after": after,
-                },
-                ensure_ascii=False,
-                indent=2,
-            )
-        )
-        return
+        return {
+            "cdp_mode": True,
+            "display_id": mc.display_id,
+            "vd_preset": mc.vd_preset,
+            "attempted": read_count,
+            "read_ok": res["read_ok"],
+            "external_skips": res["external_skips"],
+            "read_titles": res["read_titles"][:12],
+            "battery_percent": get_battery_level(args.adb, status=st),
+            "after": after,
+        }
 
     # Fallback: PIL+numpy local pixel filter (when Bing WebView Debug is not enabled)
     read_ok = 0
     video_or_empty_scrolls = 0
     external_skips = 0
-    max_scrolls = max(18, args.count * 3)
+    max_scrolls = max(18, read_count * 3)
     feed_shot = out_dir / "bing_read_scan.jpg"
 
     for _ in range(max_scrolls):
-        if read_ok >= args.count:
+        if read_ok >= read_count:
             break
         mc.screenshot(feed_shot)
         candidates = find_text_article_tap_ys(feed_shot)
         if not candidates:
             video_or_empty_scrolls += 1
         for tap_y in candidates:
-            if read_ok >= args.count:
+            if read_ok >= read_count:
                 break
-            mc.call("phone_tap", {"x": 260, "y": tap_y, "coord_space": "image"})
+            mc.tap_ref(260, tap_y)
             time.sleep(2.1)
 
             fg = mc.call_json("phone_foreground_app")
@@ -1583,45 +1712,101 @@ def cmd_bing_read(mc: MCPClient, args):
                 ensure_bing_app(mc)
                 continue
 
-            scroll_article_to_bottom(mc, flings=args.flings)
+            scroll_article_to_bottom(mc, flings=read_flings)
             read_ok += 1
             mc.call("phone_keyevent", {"keycode": "BACK"})
             time.sleep(0.9)
 
-        if read_ok < args.count:
-            mc.call("phone_swipe", {"x1": 260, "y1": 1340, "x2": 260, "y2": 220, "duration_ms": 230, "coord_space": "image"})
+        if read_ok < read_count:
+            mc.swipe_ref(260, 1340, 260, 220, duration_ms=230)
             time.sleep(0.8)
 
     after = open_bing_rewards_and_capture(mc, out_dir, "bing_read_after")
-    print(
-        json.dumps(
-            {
-                "cdp_mode": False,
-                "attempted": args.count,
-                "read_ok": read_ok,
-                "video_or_empty_scrolls": video_or_empty_scrolls,
-                "external_skips": external_skips,
-                "battery_percent": get_battery_level(args.adb),
-                **after,
-            },
-            ensure_ascii=False,
-            indent=2,
-        )
-    )
+    return {
+        "cdp_mode": False,
+        "display_id": mc.display_id,
+        "vd_preset": mc.vd_preset,
+        "attempted": read_count,
+        "read_ok": read_ok,
+        "video_or_empty_scrolls": video_or_empty_scrolls,
+        "external_skips": external_skips,
+        "battery_percent": get_battery_level(args.adb, status=st),
+        **after,
+    }
+
+
+def cmd_bing_read(mc: MCPClient, args):
+    res = run_bing_read(mc, args)
+    print(json.dumps(res, ensure_ascii=False, indent=2))
+
+
+def parse_read_to_earn_progress(raw_val) -> tuple[int | None, int]:
+    s = str(raw_val or "").strip()
+    m = re.match(r"^(\d+)(?:/(\d+))?$", s)
+    if not m:
+        return None, 30
+    cur = int(m.group(1))
+    cap = int(m.group(2) or 30)
+    return cur, cap
+
+
+def cmd_daily(mc: MCPClient, args):
+    """Run full daily Microsoft Rewards suite inside ONE VirtualDisplay session:
+    1) Edge CDP (Daily Set + Daily Cards + Explore + Quests + Bonus)
+    2) Bing App check-in (0-screenshot CDP, skipped if already checked)
+    3) Bing App Read-to-Earn (only reads exact remaining articles needed to reach 30/30)
+    """
+    t0 = time.monotonic()
+    out = {
+        "mode": "virtual_display" if mc.display_id > 0 else "physical_display",
+        "display_id": mc.display_id,
+        "vd_preset": mc.vd_preset,
+        "edge": None,
+        "bing_checkin": None,
+        "bing_read": None,
+        "stopped_reason": "",
+    }
+
+    if not getattr(args, "skip_edge", False):
+        edge_res = run_edge_all(mc, args)
+        out["edge"] = edge_res
+        if edge_res.get("stopped_reason"):
+            out["stopped_reason"] = edge_res["stopped_reason"]
+            out["elapsed_sec"] = round(time.monotonic() - t0, 1)
+            print(json.dumps(out, ensure_ascii=False, indent=2))
+            return
+
+    if not getattr(args, "skip_bing", False):
+        ci_res = run_bing_checkin(mc, args)
+        out["bing_checkin"] = ci_res
+        rd_raw = ((ci_res.get("after") or {}).get("readToEarn")) if isinstance(ci_res.get("after"), dict) else None
+        cur_pts, cap_pts = parse_read_to_earn_progress(rd_raw)
+        if cur_pts is not None and cur_pts >= cap_pts:
+            out["bing_read"] = {"skipped": True, "reason": f"already_{cur_pts}/{cap_pts}", "readToEarn": rd_raw}
+        else:
+            max_read = int(getattr(args, "max_read", 10))
+            if cur_pts is not None:
+                need = max(1, min(max_read, (cap_pts - cur_pts + 2) // 3))
+            else:
+                need = max_read
+            out["bing_read"] = run_bing_read(mc, args, count=need, skip=0, flings=int(getattr(args, "flings", 3)))
+
+    out["elapsed_sec"] = round(time.monotonic() - t0, 1)
+    print(json.dumps(out, ensure_ascii=False, indent=2))
 
 
 def cmd_bing_feed_shot(mc: MCPClient, args):
     require_guard_active(mc)
     out_dir = Path(args.out_dir)
     ensure_bing_app(mc)
-    mc.call("phone_tap", {"x": 86, "y": 1515, "coord_space": "image"})
+    mc.tap_ref(86, 1515)
     time.sleep(1.0)
     for _ in range(args.swipes):
-        mc.call("phone_swipe", {"x1": 260, "y1": 1350, "x2": 260, "y2": 300, "duration_ms": 220, "coord_space": "image"})
+        mc.swipe_ref(260, 1350, 260, 300, duration_ms=220)
         time.sleep(0.5)
     p = out_dir / "bing_feed.jpg"
     mc.screenshot(p)
-    print(json.dumps({"screenshot": str(p)}, ensure_ascii=False, indent=2))
+    print(json.dumps({"display_id": mc.display_id, "screenshot": str(p)}, ensure_ascii=False, indent=2))
 
 
 def cmd_bing_tap_article(mc: MCPClient, args):
@@ -1686,16 +1871,26 @@ def cmd_edge_quiz_click(mc: MCPClient, args):
 
 
 def main():
-    p = argparse.ArgumentParser(description="Xiaomi 13 Microsoft Rewards daily automation runner")
+    p = argparse.ArgumentParser(description="Xiaomi 13 Microsoft Rewards daily automation runner (VirtualDisplay default)")
     p.add_argument("--host", default=DEFAULT_HOST)
     p.add_argument("--adb", default=DEFAULT_ADB)
     p.add_argument("--out-dir", default=DEFAULT_OUT)
-    p.add_argument("--virtual-display", action="store_true", help="Run silently in a hidden offscreen VirtualDisplay without disturbing Display #0")
+    p.add_argument("--virtual-display", action="store_true", default=True, help="Run silently in a hidden offscreen VirtualDisplay (default: on)")
+    p.add_argument("--physical-display", "--no-virtual-display", dest="physical_display", action="store_true", help="Run on physical main screen (Display #0) instead of hidden VirtualDisplay")
     p.add_argument("--vd-preset", choices=["balanced", "eco", "hd"], default="balanced", help="VirtualDisplay resolution preset: balanced (720x1600@300, default), eco (540x1200@220), hd (1080x2400@440)")
-    p.add_argument("--display-id", type=int, default=0, help="Reuse an existing display_id (0=main screen)")
+    p.add_argument("--display-id", type=int, default=0, help="Reuse an existing display_id (0=auto-create VirtualDisplay unless --physical-display)")
     sub = p.add_subparsers(dest="cmd", required=True)
 
-    sub.add_parser("status", help="Check daemon, guard, battery, and Rewards summary")
+    sub.add_parser("status", help="Check daemon, guard, battery, and Rewards summary (read-only, no VirtualDisplay)")
+
+    p_daily = sub.add_parser("daily", help="One-shot full daily Rewards run inside ONE hidden VirtualDisplay (Edge + Bing check-in + smart Read-to-Earn)")
+    p_daily.add_argument("--search-interval", type=float, default=6.0)
+    p_daily.add_argument("--with-search", action="store_true", help="Also run Bing search loop on mobile (off by default; NAS handles paced searches)")
+    p_daily.add_argument("--skip-edge", action="store_true", help="Skip Edge CDP tasks")
+    p_daily.add_argument("--skip-bing", action="store_true", help="Skip Bing App check-in and Read-to-Earn")
+    p_daily.add_argument("--day", type=int, default=0, help="Optional Day 1-7 check-in slot override")
+    p_daily.add_argument("--max-read", type=int, default=10, help="Max text articles to read if Read-to-Earn < 30/30")
+    p_daily.add_argument("--flings", type=int, default=3, help="Fast downward flings per article to reach bottom")
 
     p_edge = sub.add_parser("edge-all", help="Run mobile Edge CDP Rewards tasks (daily + explore + quests + bonus; skips Bing search by default)")
     p_edge.add_argument("--search-interval", type=float, default=6.0)
@@ -1730,6 +1925,7 @@ def main():
 
     dispatch = {
         "status": cmd_status,
+        "daily": cmd_daily,
         "edge-all": cmd_edge_all,
         "bing-check": cmd_bing_check,
         "bing-checkin": cmd_bing_checkin,
@@ -1739,7 +1935,7 @@ def main():
         "edge-quiz-inspect": cmd_edge_quiz_inspect,
         "edge-quiz-click": cmd_edge_quiz_click,
     }
-    use_vd = bool(args.virtual_display) and args.cmd != "status"
+    use_vd = (not args.physical_display) and args.display_id == 0 and args.cmd != "status"
     with mc.virtual_display(enabled=use_vd, preset=args.vd_preset):
         dispatch[args.cmd](mc, args)
 

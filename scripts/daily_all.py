@@ -70,16 +70,22 @@ def main():
     p.add_argument("--skip-ms", action="store_true")
     p.add_argument("--skip-jd", action="store_true")
     p.add_argument("--with-search", action="store_true", help="Also run Bing search on mobile (default skips search, handled by NAS)")
-    p.add_argument("--virtual-display", action="store_true", help="Run silently in hidden offscreen VirtualDisplay without disturbing Display #0")
-    p.add_argument("--vd-preset", choices=["balanced", "eco", "hd"], default="balanced", help="VirtualDisplay resolution preset: balanced (720x1600@300), eco (540x1200@220), hd (1080x2400@440)")
+    p.add_argument("--virtual-display", action="store_true", default=True, help="Run silently in hidden offscreen VirtualDisplay (default: on)")
+    p.add_argument("--physical-display", "--no-virtual-display", dest="physical_display", action="store_true", help="Run on physical main screen (Display #0) instead of VirtualDisplay")
+    p.add_argument("--vd-preset", choices=["balanced", "eco", "hd"], default="balanced", help="VirtualDisplay resolution preset: balanced (720x1600@300, default), eco (540x1200@220), hd (1080x2400@440)")
     p.add_argument("--search-interval", type=float, default=6.0)
     p.add_argument("--jd-browse-sec", type=float, default=8.5)
     args = p.parse_args()
 
     t_start = time.monotonic()
-    common = ["--host", args.host, "--adb", args.adb]
-    if args.virtual_display:
-        common.extend(["--virtual-display", "--vd-preset", args.vd_preset])
+    use_vd = not args.physical_display
+    ms_common = ["--host", args.host, "--adb", args.adb]
+    jd_common = ["--host", args.host, "--adb", args.adb]
+    if use_vd:
+        ms_common.extend(["--vd-preset", args.vd_preset])
+        jd_common.extend(["--virtual-display", "--vd-preset", args.vd_preset])
+    else:
+        ms_common.append("--physical-display")
     results = []
     aborted_reason = None
 
@@ -92,39 +98,23 @@ def main():
         return False
 
     if not args.skip_ms:
-        edge_cmd = [sys.executable, str(REWARDS_RUNNER), *common, "edge-all", "--search-interval", str(args.search_interval)]
+        ms_cmd = [sys.executable, str(REWARDS_RUNNER), *ms_common, "daily", "--search-interval", str(args.search_interval)]
         if args.with_search:
-            edge_cmd.append("--with-search")
-        r_edge = run_step("MS Edge CDP", edge_cmd)
-        results.append(r_edge)
-        if r_edge["rc"] != 0:
-            print(f"[WARN] MS Edge step exited {r_edge['rc']}", flush=True)
-        if not check_abort(r_edge):
-            r_ci = run_step("Bing Check-in", [sys.executable, str(REWARDS_RUNNER), *common, "bing-checkin"])
-            results.append(r_ci)
-            if not check_abort(r_ci):
-                # Skip bing-read automatically if 0-screenshot DOM already shows Read-to-Earn 30 or 30/30
-                read_done = False
-                try:
-                    rd_val = str(((r_ci.get("json") or {}).get("after") or {}).get("readToEarn") or "").strip()
-                    if re.match(r"^30(?:/30)?$", rd_val):
-                        read_done = True
-                        print(f"[INFO] Bing Read-to-Earn already {rd_val} per DOM; skipping bing-read.", flush=True)
-                except Exception:
-                    pass
-                if not read_done:
-                    r_rd = run_step("Bing Read 30/30", [sys.executable, str(REWARDS_RUNNER), *common, "bing-read", "--count", "10"])
-                    results.append(r_rd)
-                    check_abort(r_rd)
+            ms_cmd.append("--with-search")
+        r_ms = run_step("MS Rewards Daily", ms_cmd)
+        results.append(r_ms)
+        if r_ms["rc"] != 0:
+            print(f"[WARN] MS Rewards daily step exited {r_ms['rc']}", flush=True)
+        check_abort(r_ms)
 
     if not args.skip_jd and not aborted_reason:
         r_farm = run_step(
             "JD 东东农场",
-            [sys.executable, str(JD_RUNNER), *common, "farm-all", "--max-browse", "24", "--browse-sec", str(args.jd_browse_sec)],
+            [sys.executable, str(JD_RUNNER), *jd_common, "farm-all", "--max-browse", "24", "--browse-sec", str(args.jd_browse_sec)],
         )
         results.append(r_farm)
         if not check_abort(r_farm):
-            r_bean = run_step("JD 领京豆刮卡", [sys.executable, str(JD_RUNNER), *common, "bean-signin"])
+            r_bean = run_step("JD 领京豆刮卡", [sys.executable, str(JD_RUNNER), *jd_common, "bean-signin"])
             results.append(r_bean)
             check_abort(r_bean)
 
