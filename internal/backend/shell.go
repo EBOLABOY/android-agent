@@ -531,13 +531,16 @@ func (b *ShellBackend) Tap(ctx context.Context, x, y int) error {
 		return err
 	}
 
-	if ev := b.ensureTouch(); ev != nil && ev.Available() && b.isPortrait(cctx) {
-		sw, sh := b.portraitDimensions(cctx)
-		if err := ev.Tap(cctx, x, y, sw, sh); err == nil {
-			b.setLastTouchMethod("evdev:" + ev.Device().Path)
-			return nil
-		} else if cctx.Err() != nil {
-			return err
+	if ev := b.ensureTouch(); ev != nil && ev.Available() {
+		if rot, ok := b.currentRotation(cctx); ok {
+			sw, sh := b.portraitDimensions(cctx)
+			px, py := RotateToPortrait(x, y, sw, sh, rot)
+			if err := ev.Tap(cctx, px, py, sw, sh); err == nil {
+				b.setLastTouchMethod("evdev:" + ev.Device().Path)
+				return nil
+			} else if cctx.Err() != nil {
+				return err
+			}
 		}
 	}
 
@@ -560,13 +563,16 @@ func (b *ShellBackend) LongPress(ctx context.Context, x, y, durationMs int) erro
 		return err
 	}
 
-	if ev := b.ensureTouch(); ev != nil && ev.Available() && b.isPortrait(cctx) {
-		sw, sh := b.portraitDimensions(cctx)
-		if err := ev.LongPress(cctx, x, y, sw, sh, durationMs); err == nil {
-			b.setLastTouchMethod("evdev:" + ev.Device().Path)
-			return nil
-		} else if cctx.Err() != nil {
-			return err
+	if ev := b.ensureTouch(); ev != nil && ev.Available() {
+		if rot, ok := b.currentRotation(cctx); ok {
+			sw, sh := b.portraitDimensions(cctx)
+			px, py := RotateToPortrait(x, y, sw, sh, rot)
+			if err := ev.LongPress(cctx, px, py, sw, sh, durationMs); err == nil {
+				b.setLastTouchMethod("evdev:" + ev.Device().Path)
+				return nil
+			} else if cctx.Err() != nil {
+				return err
+			}
 		}
 	}
 	return b.cmdInputSwipe(cctx, x, y, x, y, durationMs)
@@ -583,13 +589,17 @@ func (b *ShellBackend) Swipe(ctx context.Context, x1, y1, x2, y2, durationMs int
 		return err
 	}
 
-	if ev := b.ensureTouch(); ev != nil && ev.Available() && b.isPortrait(cctx) {
-		sw, sh := b.portraitDimensions(cctx)
-		if err := ev.Swipe(cctx, x1, y1, x2, y2, sw, sh, durationMs); err == nil {
-			b.setLastTouchMethod("evdev:" + ev.Device().Path)
-			return nil
-		} else if cctx.Err() != nil {
-			return err
+	if ev := b.ensureTouch(); ev != nil && ev.Available() {
+		if rot, ok := b.currentRotation(cctx); ok {
+			sw, sh := b.portraitDimensions(cctx)
+			px1, py1 := RotateToPortrait(x1, y1, sw, sh, rot)
+			px2, py2 := RotateToPortrait(x2, y2, sw, sh, rot)
+			if err := ev.Swipe(cctx, px1, py1, px2, py2, sw, sh, durationMs); err == nil {
+				b.setLastTouchMethod("evdev:" + ev.Device().Path)
+				return nil
+			} else if cctx.Err() != nil {
+				return err
+			}
 		}
 	}
 	return b.cmdInputSwipe(cctx, x1, y1, x2, y2, durationMs)

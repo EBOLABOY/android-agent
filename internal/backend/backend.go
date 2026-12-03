@@ -1,15 +1,32 @@
 package backend
 
-import "context"
+import (
+	"context"
+
+	"android-agent/internal/imgutil"
+)
+
+type ScreenshotOptions struct {
+	TargetWidth int
+	Quality     int
+	Crop        *imgutil.CropRect
+	Annotate    bool
+}
 
 type ScreenshotResult struct {
-	JPEG          []byte
-	Width         int
-	Height        int
-	OrigWidth     int
-	OrigHeight    int
-	CaptureMethod string
-	ElapsedMs     int64
+	JPEG           []byte
+	Width          int
+	Height         int
+	OrigWidth      int
+	OrigHeight     int
+	CropX          int
+	CropY          int
+	CropWidth      int
+	CropHeight     int
+	AnnotatedCount int
+	UITreeText     string
+	CaptureMethod  string
+	ElapsedMs      int64
 }
 
 type ForegroundInfo struct {
@@ -23,13 +40,52 @@ type ScreenInfo struct {
 	Density int `json:"density"`
 }
 
-// DeviceBackend abstracts low-level Android operations so Phase 1 (Root Shell + app_process64)
-// can be seamlessly replaced by Phase 2 (LSPosed @agent_sys in-memory daemon) without changing MCP.
+type DeviceState struct {
+	BatteryPercent int     `json:"battery_percent"`
+	BatteryStatus  string  `json:"battery_status,omitempty"`
+	BatteryTempC   float64 `json:"battery_temp_c,omitempty"`
+	ScreenOn       bool    `json:"screen_on"`
+	Rotation       int     `json:"rotation"`
+	Orientation    string  `json:"orientation"`
+	WifiUp         bool    `json:"wifi_up"`
+}
+
+type NotificationItem struct {
+	Package string `json:"package"`
+	ID      string `json:"id,omitempty"`
+	Tag     string `json:"tag,omitempty"`
+	Title   string `json:"title,omitempty"`
+	Text    string `json:"text,omitempty"`
+	Ongoing bool   `json:"ongoing,omitempty"`
+}
+
+type WaitOptions struct {
+	Text      string
+	GoneText  string
+	Package   string
+	UIChanged bool
+	TimeoutMs int
+	PollMs    int
+}
+
+type WaitResult struct {
+	Matched   bool          `json:"matched"`
+	Reason    string        `json:"reason"`
+	ElapsedMs int64         `json:"elapsed_ms"`
+	Polls     int           `json:"polls"`
+	Package   string        `json:"package,omitempty"`
+	UITree    *UITreeResult `json:"-"`
+}
+
+// DeviceBackend abstracts low-level Android operations so the MCP scaffold stays decoupled from OS mechanics.
 type DeviceBackend interface {
 	Name() string
 	ScreenInfo(ctx context.Context) (ScreenInfo, error)
+	DeviceState(ctx context.Context) DeviceState
 	Screenshot(ctx context.Context, targetWidth, quality int) (*ScreenshotResult, error)
+	ScreenshotWithOptions(ctx context.Context, opts ScreenshotOptions) (*ScreenshotResult, error)
 	Tap(ctx context.Context, x, y int) error
+	DoubleTap(ctx context.Context, x, y int) error
 	LongPress(ctx context.Context, x, y, durationMs int) error
 	Swipe(ctx context.Context, x1, y1, x2, y2, durationMs int) error
 	KeyEvent(ctx context.Context, keycode string) error
@@ -38,11 +94,15 @@ type DeviceBackend interface {
 	GetClipboard(ctx context.Context) (string, error)
 	ForegroundApp(ctx context.Context) (ForegroundInfo, error)
 	LaunchApp(ctx context.Context, pkg string) error
+	StopApp(ctx context.Context, pkg string) error
+	ListApps(ctx context.Context, query string, thirdPartyOnly bool, limit int) ([]string, error)
 	OpenDeepLink(ctx context.Context, uri, pkg string) error
 	PostNotification(ctx context.Context, tag, title, text string) error
+	ListNotifications(ctx context.Context, limit int, includeOngoing bool, redact bool) ([]NotificationItem, error)
 	UITree(ctx context.Context, opts UITreeOptions) (*UITreeResult, error)
 	TapNode(ctx context.Context, id int) (*UINode, int, int, error)
 	ScrollNode(ctx context.Context, id int, direction string, distance float64, durationMs int) ([4]int, [4]int, error)
+	WaitFor(ctx context.Context, opts WaitOptions, isBlocked func() (bool, string)) (*WaitResult, error)
 	StopMicroKernel(reason string)
 	MicroKernelRunning() bool
 	TouchStatus() TouchStatusInfo

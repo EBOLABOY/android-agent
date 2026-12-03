@@ -33,6 +33,8 @@ type fakeBackend struct {
 	lastKey          string
 	lastDeepLink     [2]string
 	lastNotif        [3]string
+	lastStoppedPkg   string
+	doubleTaps       int
 	clip             string
 	shotOrigW        int
 	shotOrigH        int
@@ -69,6 +71,101 @@ func (f *fakeBackend) Screenshot(_ context.Context, targetWidth, quality int) (*
 		OrigHeight:    c.OrigHeight,
 		CaptureMethod: "fake",
 		ElapsedMs:     5,
+	}, nil
+}
+func (f *fakeBackend) DeviceState(_ context.Context) backend.DeviceState {
+	return backend.DeviceState{
+		BatteryPercent: 85,
+		BatteryStatus:  "Discharging",
+		BatteryTempC:   32.5,
+		ScreenOn:       true,
+		Rotation:       0,
+		Orientation:    "portrait",
+		WifiUp:         true,
+	}
+}
+func (f *fakeBackend) ScreenshotWithOptions(_ context.Context, opts backend.ScreenshotOptions) (*backend.ScreenshotResult, error) {
+	f.mu.Lock()
+	origW, origH := f.shotOrigW, f.shotOrigH
+	f.mu.Unlock()
+	if origW <= 0 || origH <= 0 {
+		origW, origH = 1080, 2400
+	}
+	img := image.NewRGBA(image.Rect(0, 0, origW, origH))
+	for y := 0; y < 100 && y < origH; y++ {
+		for x := 0; x < 100 && x < origW; x++ {
+			img.SetRGBA(x, y, color.RGBA{R: 20, G: 180, B: 90, A: 255})
+		}
+	}
+	var boxes []imgutil.AnnotationBox
+	uiText := ""
+	if opts.Annotate {
+		boxes = []imgutil.AnnotationBox{{ID: 1, Bounds: [4]int{100, 200, 300, 280}}}
+		uiText = "[1] Button: 确认"
+	}
+	p, err := imgutil.ProcessImage(img, imgutil.ProcessOptions{
+		TargetWidth: opts.TargetWidth,
+		Quality:     opts.Quality,
+		Crop:        opts.Crop,
+		Annotations: boxes,
+	})
+	if err != nil {
+		return nil, err
+	}
+	return &backend.ScreenshotResult{
+		JPEG:           p.JPEG,
+		Width:          p.Width,
+		Height:         p.Height,
+		OrigWidth:      p.OrigWidth,
+		OrigHeight:     p.OrigHeight,
+		CropX:          p.CropX,
+		CropY:          p.CropY,
+		CropWidth:      p.CropWidth,
+		CropHeight:     p.CropHeight,
+		AnnotatedCount: p.AnnotatedCount,
+		UITreeText:     uiText,
+		CaptureMethod:  "fake",
+		ElapsedMs:      5,
+	}, nil
+}
+func (f *fakeBackend) DoubleTap(_ context.Context, x, y int) error {
+	f.mu.Lock()
+	f.lastTap = [2]int{x, y}
+	f.doubleTaps++
+	f.mu.Unlock()
+	return nil
+}
+func (f *fakeBackend) StopApp(_ context.Context, pkg string) error {
+	f.mu.Lock()
+	f.lastStoppedPkg = pkg
+	f.mu.Unlock()
+	return nil
+}
+func (f *fakeBackend) ListApps(_ context.Context, query string, _ bool, _ int) ([]string, error) {
+	all := []string{"com.microsoft.emmx", "com.microsoft.bing", "com.jingdong.app.mall"}
+	var out []string
+	for _, p := range all {
+		if query == "" || strings.Contains(p, query) {
+			out = append(out, p)
+		}
+	}
+	return out, nil
+}
+func (f *fakeBackend) ListNotifications(_ context.Context, _ int, _ bool, redact bool) ([]backend.NotificationItem, error) {
+	txt := "验证码 123456"
+	if redact {
+		txt = backend.RedactSensitiveText(txt)
+	}
+	return []backend.NotificationItem{{Package: "com.demo.sms", Title: "SMS", Text: txt}}, nil
+}
+func (f *fakeBackend) WaitFor(_ context.Context, opts backend.WaitOptions, _ func() (bool, string)) (*backend.WaitResult, error) {
+	return &backend.WaitResult{
+		Matched:   true,
+		Reason:    "condition matched",
+		ElapsedMs: 120,
+		Polls:     2,
+		Package:   "com.microsoft.emmx",
+		UITree:    &backend.UITreeResult{Text: "[1] Button: " + opts.Text},
 	}, nil
 }
 func (f *fakeBackend) Tap(_ context.Context, x, y int) error {
@@ -309,10 +406,10 @@ func TestMCPScaffoldLifecycleAndPureTools(t *testing.T) {
 	}
 	for _, mustHave := range []string{
 		"phone_status", "phone_ui_tree", "phone_tap_node", "phone_scroll_node",
-		"phone_screenshot", "phone_tap", "phone_long_press", "phone_swipe",
+		"phone_screenshot", "phone_double_tap", "phone_wait_for", "phone_tap", "phone_long_press", "phone_swipe",
 		"phone_keyevent", "phone_input_text", "phone_clipboard_set", "phone_clipboard_get",
-		"phone_foreground_app", "phone_launch_app", "phone_open_deeplink", "phone_tap_and_type",
-		"post_notification", "agent_pause", "agent_resume",
+		"phone_foreground_app", "phone_launch_app", "phone_stop_app", "phone_list_apps", "phone_open_deeplink", "phone_tap_and_type",
+		"post_notification", "phone_notifications_list", "agent_pause", "agent_resume",
 		"cdp_list_sockets", "cdp_status", "cdp_list_targets", "cdp_command",
 	} {
 		if !toolSet[mustHave] {
@@ -405,6 +502,77 @@ func TestMCPScaffoldLifecycleAndPureTools(t *testing.T) {
 	be.mu.Unlock()
 	if gotText != "你好世界" {
 		t.Fatalf("expected text 你好世界, got %q", gotText)
+	}
+
+	// 5. Annotated + cropped screenshot + cropped image-coordinate tap offset
+	_, body = postMCP(t, ts, tok, sid, map[string]any{
+		"jsonrpc": "2.0",
+		"id":      7,
+		"method":  "tools/call",
+		"params": map[string]any{
+			"name":      "phone_screenshot",
+			"arguments": map[string]any{"annotate": true, "crop": []int{100, 200, 640, 800}, "width": 270},
+		},
+	})
+	if strings.Contains(string(body), `"isError":true`) || !strings.Contains(string(body), `\"annotated_count\":1`) || !strings.Contains(string(body), "[1] Button: 确认") {
+		t.Fatalf("annotated/cropped screenshot failed: %s", string(body))
+	}
+	// Tap (135, 150) on 270x300 cropped image (scale 2x, offset 100,200) -> physical (370, 500)
+	_, body = postMCP(t, ts, tok, sid, map[string]any{
+		"jsonrpc": "2.0",
+		"id":      8,
+		"method":  "tools/call",
+		"params": map[string]any{
+			"name":      "phone_double_tap",
+			"arguments": map[string]any{"x": 135, "y": 150, "coord_space": "image"},
+		},
+	})
+	if strings.Contains(string(body), `"isError":true`) {
+		t.Fatalf("phone_double_tap failed: %s", string(body))
+	}
+	be.mu.Lock()
+	gotTap, dtCount := be.lastTap, be.doubleTaps
+	be.mu.Unlock()
+	if gotTap != [2]int{370, 500} || dtCount != 1 {
+		t.Fatalf("expected cropped double-tap at (370,500) count=1, got %v count=%d", gotTap, dtCount)
+	}
+
+	// 6. WaitFor, ListApps, Notifications (default redaction), StopApp (blocks guarded)
+	_, body = postMCP(t, ts, tok, sid, map[string]any{
+		"jsonrpc": "2.0",
+		"id":      9,
+		"method":  "tools/call",
+		"params":  map[string]any{"name": "phone_wait_for", "arguments": map[string]any{"text": "Claim"}},
+	})
+	if !strings.Contains(string(body), `\"matched\":true`) {
+		t.Fatalf("phone_wait_for failed: %s", string(body))
+	}
+	_, body = postMCP(t, ts, tok, sid, map[string]any{
+		"jsonrpc": "2.0",
+		"id":      10,
+		"method":  "tools/call",
+		"params":  map[string]any{"name": "phone_list_apps", "arguments": map[string]any{"query": "microsoft"}},
+	})
+	if !strings.Contains(string(body), `\"count\":2`) {
+		t.Fatalf("phone_list_apps failed: %s", string(body))
+	}
+	_, body = postMCP(t, ts, tok, sid, map[string]any{
+		"jsonrpc": "2.0",
+		"id":      11,
+		"method":  "tools/call",
+		"params":  map[string]any{"name": "phone_notifications_list"},
+	})
+	if strings.Contains(string(body), "123456") || !strings.Contains(string(body), "[REDACTED_OTP]") {
+		t.Fatalf("phone_notifications_list default redaction failed: %s", string(body))
+	}
+	_, body = postMCP(t, ts, tok, sid, map[string]any{
+		"jsonrpc": "2.0",
+		"id":      12,
+		"method":  "tools/call",
+		"params":  map[string]any{"name": "phone_stop_app", "arguments": map[string]any{"package": "com.android.bankabc"}},
+	})
+	if !strings.Contains(string(body), `"isError":true`) {
+		t.Fatalf("expected guarded stop_app to fail: %s", string(body))
 	}
 }
 

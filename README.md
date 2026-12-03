@@ -1,4 +1,4 @@
-# Android Control Scaffold (`v1.1.0`)
+# Android Control Scaffold (`v1.2.0`)
 
 Headless KernelSU remote-control scaffold for Android (tested on Xiaomi 13 / HyperOS / Android 16).
 
@@ -34,10 +34,10 @@ One KernelSU module (`/data/adb/modules/android_agent`) supervises two isolated 
 
 All endpoints require `Authorization: Bearer <token>` and enforce Host/Origin DNS-rebinding checks.
 
-- **Status & Guard**: `phone_status`, `agent_pause`, `agent_resume`
-- **Observation**: `phone_ui_tree` (`<50ms` in-memory UiAutomation), `phone_screenshot`, `phone_foreground_app`
-- **Interaction**: `phone_tap`, `phone_tap_node`, `phone_scroll_node`, `phone_long_press`, `phone_swipe`, `phone_keyevent`, `phone_input_text`, `phone_tap_and_type`
-- **Clipboard & System**: `phone_clipboard_set`, `phone_clipboard_get`, `phone_launch_app`, `phone_open_deeplink`, `post_notification`
+- **Status & Guard**: `phone_status` (includes zero-fork sysfs battery/screen/rotation/Wi-Fi state), `agent_pause`, `agent_resume`
+- **Observation & Sync**: `phone_ui_tree` (`<50ms` in-memory UiAutomation), `phone_screenshot` (supports `annotate=true` Set-of-Mark `[id]` boxes and `crop=[x1,y1,x2,y2]`), `phone_wait_for` (on-device ~180ms UI polling), `phone_foreground_app`, `phone_notifications_list` (with local OTP/card PII redaction)
+- **Interaction (4-Rotation Evdev)**: `phone_tap`, `phone_double_tap`, `phone_tap_node`, `phone_scroll_node`, `phone_long_press`, `phone_swipe`, `phone_keyevent`, `phone_input_text`, `phone_tap_and_type`
+- **Clipboard & App Lifecycle**: `phone_clipboard_set`, `phone_clipboard_get` (optional PII redaction), `phone_list_apps`, `phone_launch_app`, `phone_stop_app`, `phone_open_deeplink`, `post_notification`
 - **Browser / WebView CDP**: `cdp_list_sockets`, `cdp_status`, `cdp_list_targets`, `cdp_command`
 
 Minimal HTTP health/guard endpoints: `GET /health`, `GET /api/v1/status`, `POST /api/v1/pause`, `POST /api/v1/resume`.
@@ -55,7 +55,7 @@ This runs:
 2. Full host unit & race tests (`go test -v -race ./...`, including `agentd` MCP/backend/guard/CDP and `ksu-sshd` auth/CIDR/loopback-forward tests)
 3. Static `linux/arm64` cross-compilation of `ksu-module/bin/agentd` and `ksu-module/bin/ksu-sshd`
 4. ELF static linkage verification
-5. Flashable KernelSU module packaging (`dist/android-scaffold-v1.1.0.zip`)
+5. Flashable KernelSU module packaging (`dist/android-scaffold-v1.2.0.zip`)
 
 ---
 

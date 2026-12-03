@@ -23,11 +23,12 @@ import (
 	"android-agent/internal/cdp"
 	"android-agent/internal/config"
 	"android-agent/internal/guard"
+	"android-agent/internal/imgutil"
 )
 
 const (
 	ServerName          = "android-scaffold"
-	ServerVersion       = "1.0.0"
+	ServerVersion       = "1.2.0"
 	DefaultProtoVersion = "2025-03-26"
 	mcpSessionTTL       = 2 * time.Hour
 )
@@ -64,6 +65,10 @@ type Server struct {
 type screenshotMeta struct {
 	origWidth  int
 	origHeight int
+	cropX      int
+	cropY      int
+	cropWidth  int
+	cropHeight int
 	width      int
 	height     int
 	capturedAt time.Time
@@ -411,6 +416,7 @@ func (s *Server) buildStatus(ctx context.Context) map[string]any {
 		"touch":               s.backend.TouchStatus(),
 		"uptime_sec":          int64(time.Since(s.started).Seconds()),
 		"listen_addr":         s.cfg.ListenAddr,
+		"device":              s.backend.DeviceState(ctx),
 		"guard":               s.guard.Status(),
 		"cdp":                 s.cdp.Probe(ctx),
 		"default_shot":        map[string]int{"width": s.cfg.ScreenshotWidth, "jpeg_quality": s.cfg.ScreenshotJPEGQuality},
@@ -768,15 +774,36 @@ func (s *Server) callTool(ctx context.Context, name string, args map[string]any)
 	case "phone_screenshot":
 		width := getInt(args, "width", s.cfg.ScreenshotWidth)
 		quality := getInt(args, "quality", s.cfg.ScreenshotJPEGQuality)
-		res, err := s.backend.Screenshot(ctx, width, quality)
+		annotate := getBool(args, "annotate", false)
+		crop, err := parseCropRect(args["crop"])
 		if err != nil {
 			return textErrorResult(err.Error())
+		}
+		res, err := s.backend.ScreenshotWithOptions(ctx, backend.ScreenshotOptions{
+			TargetWidth: width,
+			Quality:     quality,
+			Crop:        crop,
+			Annotate:    annotate,
+		})
+		if err != nil {
+			return textErrorResult(err.Error())
+		}
+		cropW, cropH := res.CropWidth, res.CropHeight
+		if cropW <= 0 {
+			cropW = res.OrigWidth
+		}
+		if cropH <= 0 {
+			cropH = res.OrigHeight
 		}
 		if res.OrigWidth > 0 && res.OrigHeight > 0 && res.Width > 0 && res.Height > 0 {
 			s.shotMu.Lock()
 			s.lastShot = screenshotMeta{
 				origWidth:  res.OrigWidth,
 				origHeight: res.OrigHeight,
+				cropX:      res.CropX,
+				cropY:      res.CropY,
+				cropWidth:  cropW,
+				cropHeight: cropH,
 				width:      res.Width,
 				height:     res.Height,
 				capturedAt: time.Now(),
@@ -784,36 +811,86 @@ func (s *Server) callTool(ctx context.Context, name string, args map[string]any)
 			s.shotMu.Unlock()
 		}
 		scaleX, scaleY := 1.0, 1.0
-		if res.Width > 0 && res.OrigWidth > 0 {
-			scaleX = float64(res.OrigWidth) / float64(res.Width)
+		if res.Width > 0 && cropW > 0 {
+			scaleX = float64(cropW) / float64(res.Width)
 		}
-		if res.Height > 0 && res.OrigHeight > 0 {
-			scaleY = float64(res.OrigHeight) / float64(res.Height)
+		if res.Height > 0 && cropH > 0 {
+			scaleY = float64(cropH) / float64(res.Height)
 		}
-		meta, _ := json.Marshal(map[string]any{
-			"screen_width":   res.OrigWidth,
-			"screen_height":  res.OrigHeight,
-			"image_width":    res.Width,
-			"image_height":   res.Height,
-			"jpeg_bytes":     len(res.JPEG),
-			"quality":        quality,
-			"capture_method": res.CaptureMethod,
-			"elapsed_ms":     res.ElapsedMs,
-			"scale_x":        scaleX,
-			"scale_y":        scaleY,
-		})
-		return map[string]any{
-			"content": []map[string]any{
-				{
-					"type":     "image",
-					"data":     base64.StdEncoding.EncodeToString(res.JPEG),
-					"mimeType": "image/jpeg",
-				},
-				{
-					"type": "text",
-					"text": string(meta),
-				},
+		metaObj := map[string]any{
+			"screen_width":    res.OrigWidth,
+			"screen_height":   res.OrigHeight,
+			"image_width":     res.Width,
+			"image_height":    res.Height,
+			"jpeg_bytes":      len(res.JPEG),
+			"quality":         quality,
+			"capture_method":  res.CaptureMethod,
+			"elapsed_ms":      res.ElapsedMs,
+			"scale_x":         scaleX,
+			"scale_y":         scaleY,
+			"annotated":       annotate,
+			"annotated_count": res.AnnotatedCount,
+		}
+		if crop != nil {
+			metaObj["crop"] = [4]int{res.CropX, res.CropY, res.CropX + cropW, res.CropY + cropH}
+		}
+		meta, _ := json.Marshal(metaObj)
+		content := []map[string]any{
+			{
+				"type":     "image",
+				"data":     base64.StdEncoding.EncodeToString(res.JPEG),
+				"mimeType": "image/jpeg",
 			},
+			{
+				"type": "text",
+				"text": string(meta),
+			},
+		}
+		if annotate && strings.TrimSpace(res.UITreeText) != "" {
+			content = append(content, map[string]any{
+				"type": "text",
+				"text": "UI Nodes (matched to numbered boxes on image):\n" + res.UITreeText,
+			})
+		}
+		return map[string]any{
+			"content": content,
+			"isError": false,
+		}
+
+	case "phone_double_tap":
+		x, okX := getIntStrict(args, "x")
+		y, okY := getIntStrict(args, "y")
+		if !okX || !okY {
+			return textErrorResult("x and y integer coordinates are required")
+		}
+		px, py, err := s.resolveCoords(ctx, x, y, getString(args, "coord_space", "physical"), getInt(args, "image_width", 0))
+		if err != nil {
+			return textErrorResult(err.Error())
+		}
+		if err := s.backend.DoubleTap(ctx, px, py); err != nil {
+			return textErrorResult(err.Error())
+		}
+		return textJSONResult(map[string]any{"ok": true, "x": px, "y": py}, false)
+
+	case "phone_wait_for":
+		res, err := s.backend.WaitFor(ctx, backend.WaitOptions{
+			Text:      getString(args, "text", ""),
+			GoneText:  getString(args, "gone_text", ""),
+			Package:   getString(args, "package", ""),
+			UIChanged: getBool(args, "ui_changed", false),
+			TimeoutMs: getInt(args, "timeout_ms", 5000),
+			PollMs:    getInt(args, "poll_ms", 180),
+		}, s.guard.IsActionBlocked)
+		if err != nil {
+			return textErrorResult(err.Error())
+		}
+		summary, _ := json.Marshal(res)
+		outText := string(summary)
+		if res.UITree != nil && strings.TrimSpace(res.UITree.Text) != "" {
+			outText += "\n" + res.UITree.Text
+		}
+		return map[string]any{
+			"content": []map[string]any{{"type": "text", "text": outText}},
 			"isError": false,
 		}
 
@@ -961,7 +1038,43 @@ func (s *Server) callTool(ctx context.Context, name string, args map[string]any)
 		if err != nil {
 			return textErrorResult(err.Error())
 		}
+		if getBool(args, "redact", false) {
+			text = backend.RedactSensitiveText(text)
+		}
 		return textJSONResult(map[string]any{"ok": true, "text": text}, false)
+
+	case "phone_list_apps":
+		query := getString(args, "query", "")
+		thirdParty := getBool(args, "third_party_only", true)
+		limit := getInt(args, "limit", 80)
+		pkgs, err := s.backend.ListApps(ctx, query, thirdParty, limit)
+		if err != nil {
+			return textErrorResult(err.Error())
+		}
+		return textJSONResult(map[string]any{"count": len(pkgs), "packages": pkgs}, false)
+
+	case "phone_stop_app":
+		pkg := getString(args, "package", "")
+		if s.isGuardedPackage(pkg) {
+			return textErrorResult(fmt.Sprintf("package %q is restricted by game-guard", pkg))
+		}
+		if err := s.backend.StopApp(ctx, pkg); err != nil {
+			return textErrorResult(err.Error())
+		}
+		return textJSONResult(map[string]any{"ok": true, "package": pkg}, false)
+
+	case "phone_notifications_list":
+		limit := getInt(args, "limit", 20)
+		includeOngoing := getBool(args, "include_ongoing", false)
+		redact := true
+		if _, exists := args["redact"]; exists {
+			redact = getBool(args, "redact", true)
+		}
+		items, err := s.backend.ListNotifications(ctx, limit, includeOngoing, redact)
+		if err != nil {
+			return textErrorResult(err.Error())
+		}
+		return textJSONResult(map[string]any{"count": len(items), "redacted": redact, "notifications": items}, false)
 
 	case "phone_foreground_app":
 		info, err := s.backend.ForegroundApp(ctx)
@@ -1181,16 +1294,23 @@ func (s *Server) resolveCoords(ctx context.Context, x, y int, space string, imag
 	s.shotMu.RUnlock()
 
 	if shot.origWidth > 0 && shot.origHeight > 0 && shot.width > 0 && shot.height > 0 {
+		refW, refH := shot.cropWidth, shot.cropHeight
+		if refW <= 0 {
+			refW = shot.origWidth
+		}
+		if refH <= 0 {
+			refH = shot.origHeight
+		}
 		if imageWidth <= 0 || imageWidth == shot.width {
-			scaleX := float64(shot.origWidth) / float64(shot.width)
-			scaleY := float64(shot.origHeight) / float64(shot.height)
-			return int(math.Round(float64(x) * scaleX)), int(math.Round(float64(y) * scaleY)), nil
+			scaleX := float64(refW) / float64(shot.width)
+			scaleY := float64(refH) / float64(shot.height)
+			return shot.cropX + int(math.Round(float64(x)*scaleX)), shot.cropY + int(math.Round(float64(y)*scaleY)), nil
 		}
-		if shot.origWidth <= imageWidth {
-			return x, y, nil
+		if refW <= imageWidth {
+			return shot.cropX + x, shot.cropY + y, nil
 		}
-		scale := float64(shot.origWidth) / float64(imageWidth)
-		return int(math.Round(float64(x) * scale)), int(math.Round(float64(y) * scale)), nil
+		scale := float64(refW) / float64(imageWidth)
+		return shot.cropX + int(math.Round(float64(x)*scale)), shot.cropY + int(math.Round(float64(y)*scale)), nil
 	}
 
 	if imageWidth <= 0 {
@@ -1252,12 +1372,43 @@ func toolDefinitions() []map[string]any {
 		},
 		{
 			"name":        "phone_screenshot",
-			"description": "Capture the phone screen locally, resize proportionally (default width 720px), compress to JPEG (default quality 70), and return image + coordinate metadata.",
+			"description": "Capture the phone screen locally, optionally crop [x1,y1,x2,y2] and draw Set-of-Mark [id] UI node boxes (annotate=true), resize proportionally (default width 720px), and return JPEG + coordinate metadata.",
 			"inputSchema": map[string]any{
 				"type": "object",
 				"properties": map[string]any{
-					"width":   map[string]any{"type": "integer", "description": "Target image width in pixels (default 720)"},
-					"quality": map[string]any{"type": "integer", "description": "JPEG quality 1-100 (default 70)"},
+					"width":    map[string]any{"type": "integer", "description": "Target image width in pixels (default 720)"},
+					"quality":  map[string]any{"type": "integer", "description": "JPEG quality 1-100 (default 70)"},
+					"annotate": map[string]any{"type": "boolean", "description": "Overlay numbered Set-of-Mark [id] boxes from live phone_ui_tree onto the screenshot (default false)"},
+					"crop":     map[string]any{"type": "array", "items": map[string]any{"type": "integer"}, "minItems": 4, "maxItems": 4, "description": "Optional physical-coordinate crop rect [x1, y1, x2, y2]"},
+				},
+			},
+		},
+		{
+			"name":        "phone_double_tap",
+			"description": "Double-tap on screen coordinates via hardware evdev touch (supports physical or screenshot image coordinates).",
+			"inputSchema": map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"x":           map[string]any{"type": "integer"},
+					"y":           map[string]any{"type": "integer"},
+					"coord_space": map[string]any{"type": "string", "enum": []string{"physical", "image"}, "description": "Coordinate space (default physical)"},
+					"image_width": map[string]any{"type": "integer", "description": "Reference screenshot width when coord_space='image'"},
+				},
+				"required": []string{"x", "y"},
+			},
+		},
+		{
+			"name":        "phone_wait_for",
+			"description": "Fast on-device polling (~180ms intervals via in-memory UI tree) until text appears, disappears, foreground package matches, or UI content changes. Returns matched status + fresh UI tree immediately.",
+			"inputSchema": map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"text":       map[string]any{"type": "string", "description": "Case-insensitive substring expected to appear in UI tree"},
+					"gone_text":  map[string]any{"type": "string", "description": "Case-insensitive substring expected to disappear from UI tree"},
+					"package":    map[string]any{"type": "string", "description": "Foreground package substring to wait for"},
+					"ui_changed": map[string]any{"type": "boolean", "description": "Wait until UI tree text changes from initial snapshot"},
+					"timeout_ms": map[string]any{"type": "integer", "description": "Max wait duration in ms (default 5000, max 15000)"},
+					"poll_ms":    map[string]any{"type": "integer", "description": "Polling interval in ms (default 180, min 100)"},
 				},
 			},
 		},
@@ -1344,8 +1495,48 @@ func toolDefinitions() []map[string]any {
 		},
 		{
 			"name":        "phone_clipboard_get",
-			"description": "Read current plain text from the Android clipboard.",
-			"inputSchema": map[string]any{"type": "object", "properties": map[string]any{}},
+			"description": "Read current plain text from the Android clipboard (optionally redacting OTP/card numbers when redact=true).",
+			"inputSchema": map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"redact": map[string]any{"type": "boolean", "description": "Mask OTP codes and 15-19 digit numbers locally before returning (default false)"},
+				},
+			},
+		},
+		{
+			"name":        "phone_list_apps",
+			"description": "List installed Android package names (third-party by default) with optional substring query filter.",
+			"inputSchema": map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"query":            map[string]any{"type": "string", "description": "Optional case-insensitive package substring filter"},
+					"third_party_only": map[string]any{"type": "boolean", "description": "Only list user-installed third-party apps (default true)"},
+					"limit":            map[string]any{"type": "integer", "description": "Max packages returned (default 80, max 300)"},
+				},
+			},
+		},
+		{
+			"name":        "phone_stop_app",
+			"description": "Force-stop a non-critical, non-guarded Android app by package name.",
+			"inputSchema": map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"package": map[string]any{"type": "string"},
+				},
+				"required": []string{"package"},
+			},
+		},
+		{
+			"name":        "phone_notifications_list",
+			"description": "Read active notifications from the Android notification shade (skips group summaries; redacts OTP/card numbers by default).",
+			"inputSchema": map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"limit":           map[string]any{"type": "integer", "description": "Max notifications returned (default 20, max 100)"},
+					"include_ongoing": map[string]any{"type": "boolean", "description": "Include persistent ongoing notifications (default false)"},
+					"redact":          map[string]any{"type": "boolean", "description": "Mask OTP codes and 15-19 digit card/ID numbers locally (default true)"},
+				},
+			},
 		},
 		{
 			"name":        "phone_foreground_app",
@@ -1533,6 +1724,37 @@ func getIntStrict(m map[string]any, key string) (int, bool) {
 		}
 	}
 	return 0, false
+}
+
+func parseCropRect(v any) (*imgutil.CropRect, error) {
+	if v == nil {
+		return nil, nil
+	}
+	arr, ok := v.([]any)
+	if !ok || len(arr) != 4 {
+		return nil, errors.New("crop must be a 4-element integer array [x1, y1, x2, y2]")
+	}
+	var coords [4]int
+	for i, item := range arr {
+		switch n := item.(type) {
+		case float64:
+			coords[i] = int(math.Round(n))
+		case int:
+			coords[i] = n
+		case json.Number:
+			iv, err := n.Int64()
+			if err != nil {
+				return nil, errors.New("crop coordinates must be integers")
+			}
+			coords[i] = int(iv)
+		default:
+			return nil, errors.New("crop coordinates must be integers")
+		}
+	}
+	if coords[2] <= coords[0] || coords[3] <= coords[1] {
+		return nil, fmt.Errorf("invalid crop rect %v: require x2>x1 and y2>y1", coords)
+	}
+	return &imgutil.CropRect{X1: coords[0], Y1: coords[1], X2: coords[2], Y2: coords[3]}, nil
 }
 
 func getBool(m map[string]any, key string, def bool) bool {

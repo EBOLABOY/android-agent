@@ -1,6 +1,6 @@
 id=android_agent
 name=Android Control Scaffold
-version=v1.1.0
-versionCode=1100
+version=v1.2.0
+versionCode=1200
 author=antigravity
-description=Headless Android Remote-Control Scaffold (Loopback MCP Primitives + Public-Key SSH/SFTP/Loopback-Forward — Isolated Dual-Daemon, Zero On-Device AI/WebUI)
+description=Headless Android Remote-Control Scaffold (SoM Annotated Screenshots, 4-Rotation Evdev, On-Device WaitFor, Sysfs State, UI Tree, CDP, Guard + Isolated SSH/SFTP)
