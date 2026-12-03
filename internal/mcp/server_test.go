@@ -380,6 +380,9 @@ func TestMCPScaffoldLifecycleAndPureTools(t *testing.T) {
 	if sid == "" {
 		t.Fatal("expected Mcp-Session-Id header")
 	}
+	if !strings.Contains(string(body), `"instructions":`) || !strings.Contains(string(body), "phone_wait_for") {
+		t.Fatalf("expected MCP initialize instructions in response: %s", string(body))
+	}
 
 	// 2. tools/list must contain ONLY pure scaffold primitives (zero on-device agent/workflow/memory/discover tools)
 	resp, body = postMCP(t, ts, tok, sid, map[string]any{

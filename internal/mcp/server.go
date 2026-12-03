@@ -28,9 +28,17 @@ import (
 
 const (
 	ServerName          = "android-scaffold"
-	ServerVersion       = "1.2.0"
+	ServerVersion       = "1.2.1"
 	DefaultProtoVersion = "2025-03-26"
 	mcpSessionTTL       = 2 * time.Hour
+
+	mcpServerInstructions = `Headless Android remote-control scaffold (28 low-level primitives, zero on-device AI).
+Follow this tiered strategy for maximum speed and lowest risk:
+1. Check phone_status first (includes zero-fork sysfs battery/screen/orientation state and guard status). If guard.state != "active", stop immediately and do not force-stop or bypass guarded apps.
+2. Browser/WebView pages (Edge, Bing, JD, etc.): prefer cdp_list_sockets -> cdp_list_targets -> cdp_command (~20ms direct DOM control, zero screenshots).
+3. Native Android UI: prefer phone_ui_tree (<50ms) + phone_tap_node / phone_scroll_node / phone_tap_and_type. Use phone_screenshot(annotate=true) when visual layout or unlabeled icons are needed (numbered [id] boxes map directly to phone_tap_node), and crop=[x1,y1,x2,y2] for fine details.
+4. Synchronization: after tapping or launching an app, use phone_wait_for(text/gone_text/package/ui_changed) instead of blind sleeps or repeated polling calls.
+5. Safety & privacy: phone_notifications_list redacts OTPs/card numbers by default (pass redact=false only when explicitly needed). Never attempt to bypass CAPTCHAs, biometric prompts, or security verifications—hand back to the user.`
 )
 
 type Server struct {
@@ -692,6 +700,7 @@ func (s *Server) dispatchRPC(ctx context.Context, req rpcRequest) (*rpcResponse,
 					"name":    ServerName,
 					"version": ServerVersion,
 				},
+				"instructions": mcpServerInstructions,
 			},
 		}, sid
 
