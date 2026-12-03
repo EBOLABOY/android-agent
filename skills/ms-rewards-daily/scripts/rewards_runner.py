@@ -1511,16 +1511,40 @@ def read_bing_rewards_dom(mc: MCPClient, r_tid: str, refresh: bool = True) -> di
           const todayM = txt.match(/(?:今日积分|Today['’]s points)\\s*\\n\\s*(\\d+\\/\\d+)/i);
           const readM = txt.match(/(?:阅读以赚取|Read to earn)[\\s\\S]{0,60}?(\\d+(?:\\s*\\/\\s*30)?)/i);
           const checkinM = txt.match(/(?:签入|Check in)\\s*\\n\\s*(\\d+)/i);
-          const days = Array.from(document.querySelectorAll(".check-in-card")).slice(0, 7).map(c => ({
-            text: (c.innerText || "").replace(/\\s+/g, " ").trim(),
-            inactive: !!c.querySelector(".inActive"),
-          }));
+
+          // Scope strictly to the "签入 / Check in" .check-in-template section (ignore "搜索 1 次" / "每日活动" rows)
+          const templates = Array.from(document.querySelectorAll(".check-in-template"));
+          const checkinSec = templates.find(sec => {
+            const t = (sec.querySelector(".task-cards-header .title, .title")?.innerText || "").trim();
+            return /^(签入|Check in)$/i.test(t);
+          }) || templates[0] || document;
+          const cardEls = Array.from(checkinSec.querySelectorAll(".check-in-card")).slice(0, 7);
+          let activeDay = null;
+          let hasChecked = false;
+          const days = cardEls.map((c, idx) => {
+            const w = c.querySelector(".streak-card-wrapper");
+            const cls = w ? String(w.className || "") : "";
+            const isChecked = !!c.querySelector(".streak-card-wrapper.checked, .checked-in-tick") || /\\bchecked\\b/.test(cls);
+            const isActive = !isChecked && (!!c.querySelector(".streak-card-wrapper.active") || /\\bactive\\b/.test(cls));
+            const isInactive = !isChecked && !isActive && (!!c.querySelector(".inActive") || /\\binActive\\b/i.test(cls));
+            if (isChecked) hasChecked = true;
+            if (isActive && activeDay === null) activeDay = idx + 1;
+            return {
+              text: (c.innerText || "").replace(/\\s+/g, " ").trim(),
+              state: isChecked ? "checked" : (isActive ? "active" : "inactive"),
+              checked: isChecked,
+              active: isActive,
+              inactive: isInactive,
+            };
+          });
           return {
             cdp_mode: true,
             points: ptsM ? ptsM[1] : null,
             todayProgress: todayM ? todayM[1] : null,
             readToEarn: readM ? readM[1].replace(/\\s+/g, "") : null,
             checkinReward: checkinM ? checkinM[1] : null,
+            checkinDone: activeDay === null && hasChecked,
+            activeCheckinDay: activeDay,
             days,
             snippet: txt.slice(0, 350),
           };
@@ -1579,6 +1603,21 @@ def detect_checkin_day_x(img_path: Path) -> int:
     return 0
 
 
+def parse_points_int(val) -> int | None:
+    if val is None:
+        return None
+    s = re.sub(r"[^\d]", "", str(val))
+    return int(s) if s else None
+
+
+def cdp_click_rect_on_socket(mc: MCPClient, tid: str, rect: dict, socket: str = None):
+    x = rect["x"] + rect["w"] / 2.0
+    y = rect["y"] + rect["h"] / 2.0
+    mc.cdp(tid, "Input.dispatchMouseEvent", {"type": "mouseMoved", "x": x, "y": y}, socket=socket)
+    mc.cdp(tid, "Input.dispatchMouseEvent", {"type": "mousePressed", "x": x, "y": y, "button": "left", "clickCount": 1}, socket=socket)
+    mc.cdp(tid, "Input.dispatchMouseEvent", {"type": "mouseReleased", "x": x, "y": y, "button": "left", "clickCount": 1}, socket=socket)
+
+
 def run_bing_checkin(mc: MCPClient, args) -> dict:
     st = require_guard_active(mc)
     out_dir = Path(args.out_dir)
@@ -1587,52 +1626,174 @@ def run_bing_checkin(mc: MCPClient, args) -> dict:
     r_tid = ensure_bing_rewards_webview(mc)
     if r_tid:
         dom_before = read_bing_rewards_dom(mc, r_tid, refresh=True)
-        # Click active unclaimed day card via DOM (or expand 签入 row first)
-        clicked = mc.eval_js(
-            r_tid,
-            f"""
-            (() => {{
-              const dayArg = {int(getattr(args, "day", 0) or 0)};
-              const title = Array.from(document.querySelectorAll(".title, div, span")).find(e => /^(签入|Check in)$/i.test((e.innerText || "").trim()));
-              let activeEl = document.querySelector(".check-in-card .streak-card-wrapper.active");
-              if (!activeEl && title) {{
-                title.scrollIntoView({{block: "center"}});
-                title.click();
-                activeEl = document.querySelector(".check-in-card .streak-card-wrapper.active");
-              }}
-              if (!dayArg && activeEl) {{
-                activeEl.scrollIntoView({{block: "center"}});
-                const inner = activeEl.querySelector(".circle-container, .streak-card") || activeEl;
-                const card = activeEl.closest(".check-in-card");
-                inner.click();
-                activeEl.click();
-                if (card) card.click();
-                return (card ? card.innerText : activeEl.innerText || "").replace(/\\s+/g, " ").trim();
-              }}
-              const cards = Array.from(document.querySelectorAll(".check-in-card")).slice(0, 7);
-              let target = null;
-              if (dayArg >= 1 && dayArg <= 7 && cards[dayArg - 1]) {{
-                target = cards[dayArg - 1];
-              }} else {{
-                if (cards.some(c => c.querySelector(".streak-card-wrapper.checked"))) return "already_checked";
-                const active = cards.filter(c => !c.querySelector(".inActive"));
-                if (active.length) target = active[active.length - 1];
-              }}
-              if (!target) return null;
-              target.scrollIntoView({{block: "center"}});
-              target.click();
-              return (target.innerText || "").replace(/\\s+/g, " ").trim();
-            }})()
-            """,
-            socket=BING_PKG,
-        )
-        time.sleep(2.0)
-        dom_after = read_bing_rewards_dom(mc, r_tid, refresh=False)
+        day_arg = int(getattr(args, "day", 0) or 0)
+        pts_before = parse_points_int(dom_before.get("points"))
+
+        # Check scoped "签入 / Check in" section first: never touch "搜索 1 次" or "每日活动" streak rows!
+        if day_arg == 0 and dom_before.get("checkinDone"):
+            return {
+                "cdp_mode": True,
+                "display_id": mc.display_id,
+                "vd_preset": mc.vd_preset,
+                "status": "already_checked",
+                "clicked": "already_checked",
+                "method_used": "none",
+                "verified_checked": True,
+                "points_delta": 0,
+                "before_points": dom_before.get("points"),
+                "after": dom_before,
+                "battery_percent": get_battery_level(args.adb, status=st),
+            }
+
+        # Step 1: Expand "签入 / Check in" accordion if collapsed (cards have 0x0 rect), and locate target card strictly inside it
+        def inspect_and_prepare(do_dom_click: bool = False) -> dict:
+            return mc.eval_js(
+                r_tid,
+                f"""
+                (() => {{
+                  const dayArg = {day_arg};
+                  const doClick = {str(do_dom_click).lower()};
+                  const templates = Array.from(document.querySelectorAll(".check-in-template"));
+                  const sec = templates.find(s => /^(签入|Check in)$/i.test((s.querySelector(".task-cards-header .title, .title")?.innerText || "").trim())) || templates[0];
+                  if (!sec) return {{found: false, reason: "checkin_section_not_found"}};
+
+                  const cards = Array.from(sec.querySelectorAll(".check-in-card")).slice(0, 7);
+                  if (!cards.length) return {{found: false, reason: "no_cards_in_checkin_section"}};
+
+                  // Expand accordion if cards are currently collapsed (rect 0x0)
+                  const firstRect = cards[0].getBoundingClientRect();
+                  let expandedNow = false;
+                  if (firstRect.width <= 0 || firstRect.height <= 0) {{
+                    const hdr = sec.querySelector(".task-cards-header") || sec.querySelector(".title");
+                    if (hdr) {{
+                      hdr.scrollIntoView({{block: "center"}});
+                      hdr.click();
+                      expandedNow = true;
+                    }}
+                  }}
+
+                  let target = null;
+                  let targetDay = 0;
+                  if (dayArg >= 1 && dayArg <= 7 && cards[dayArg - 1]) {{
+                    target = cards[dayArg - 1];
+                    targetDay = dayArg;
+                  }} else {{
+                    const activeIdx = cards.findIndex(c => !!c.querySelector(".streak-card-wrapper.active"));
+                    if (activeIdx >= 0) {{
+                      target = cards[activeIdx];
+                      targetDay = activeIdx + 1;
+                    }} else if (cards.some(c => !!c.querySelector(".streak-card-wrapper.checked, .checked-in-tick"))) {{
+                      return {{found: false, alreadyChecked: true, expandedNow}};
+                    }}
+                  }}
+                  if (!target) return {{found: false, reason: "no_active_checkin_card", expandedNow}};
+
+                  target.scrollIntoView({{block: "center"}});
+                  const clickEl = target.querySelector(".circle-container, .streak-card, .streak-card-wrapper.active") || target;
+                  const r = clickEl.getBoundingClientRect();
+                  const text = (target.innerText || "").replace(/\\s+/g, " ").trim();
+                  if (doClick) {{
+                    clickEl.click();
+                    const w = target.querySelector(".streak-card-wrapper");
+                    if (w && w !== clickEl) w.click();
+                    if (target !== clickEl) target.click();
+                  }}
+                  return {{
+                    found: true,
+                    expandedNow,
+                    targetDay,
+                    text,
+                    rect: {{x: r.left, y: r.top, w: r.width, h: r.height}},
+                    vw: window.innerWidth,
+                    vh: window.innerHeight,
+                  }};
+                }})()
+                """,
+                socket=BING_PKG,
+            ) or {}
+
+        prep = inspect_and_prepare(do_dom_click=False)
+        if prep.get("expandedNow"):
+            time.sleep(0.6)
+            prep = inspect_and_prepare(do_dom_click=False)
+
+        if prep.get("alreadyChecked"):
+            dom_after = read_bing_rewards_dom(mc, r_tid, refresh=False)
+            return {
+                "cdp_mode": True,
+                "display_id": mc.display_id,
+                "vd_preset": mc.vd_preset,
+                "status": "already_checked",
+                "clicked": "already_checked",
+                "method_used": "none",
+                "verified_checked": True,
+                "points_delta": 0,
+                "before_points": dom_before.get("points"),
+                "after": dom_after,
+                "battery_percent": get_battery_level(args.adb, status=st),
+            }
+
+        def check_verified(after_dom: dict, t_day: int) -> tuple[bool, int]:
+            pts_after = parse_points_int(after_dom.get("points"))
+            delta = (pts_after - pts_before) if (pts_before is not None and pts_after is not None) else 0
+            days_list = after_dom.get("days") or []
+            day_checked = (1 <= t_day <= len(days_list)) and bool(days_list[t_day - 1].get("checked"))
+            return (delta > 0 or day_checked or bool(after_dom.get("checkinDone"))), delta
+
+        clicked_text = prep.get("text")
+        target_day = int(prep.get("targetDay") or 0)
+        method_used = "none"
+        verified = False
+        delta = 0
+        dom_after = dom_before
+
+        if prep.get("found"):
+            # Attempt 1: Scoped DOM .click() on expanded 签入 card
+            inspect_and_prepare(do_dom_click=True)
+            method_used = "dom_click"
+            time.sleep(2.5)
+            dom_after = read_bing_rewards_dom(mc, r_tid, refresh=False)
+            verified, delta = check_verified(dom_after, target_day)
+
+            # Attempt 2: Real CDP Input.dispatchMouseEvent at the visible card rect center
+            if not verified:
+                prep2 = inspect_and_prepare(do_dom_click=False)
+                rect2 = prep2.get("rect") or {}
+                if prep2.get("found") and rect2.get("w", 0) > 0 and rect2.get("h", 0) > 0:
+                    cdp_click_rect_on_socket(mc, r_tid, rect2, socket=BING_PKG)
+                    method_used = "cdp_mouse"
+                    time.sleep(2.5)
+                    dom_after = read_bing_rewards_dom(mc, r_tid, refresh=False)
+                    verified, delta = check_verified(dom_after, target_day)
+
+            # Attempt 3: Native Android touch on VirtualDisplay mapped from CSS viewport coords + refresh re-verify
+            if not verified:
+                prep3 = inspect_and_prepare(do_dom_click=False)
+                rect3 = prep3.get("rect") or {}
+                vw = float(prep3.get("vw") or 384)
+                vh = float(prep3.get("vh") or 797)
+                if prep3.get("found") and rect3.get("w", 0) > 0 and rect3.get("h", 0) > 0 and vw > 0 and vh > 0:
+                    cx = rect3["x"] + rect3["w"] / 2.0
+                    cy = rect3["y"] + rect3["h"] / 2.0
+                    # Bing WebView sits below status+app top bar (~135px in 720x1600 ref canvas)
+                    rx = int(round(cx * 720.0 / vw))
+                    ry = int(round(135.0 + cy * (1600.0 - 135.0) / vh))
+                    mc.tap_ref(rx, ry)
+                    method_used = f"native_tap({rx},{ry})"
+                    time.sleep(2.5)
+                    dom_after = read_bing_rewards_dom(mc, r_tid, refresh=True)
+                    verified, delta = check_verified(dom_after, target_day)
+
         return {
             "cdp_mode": True,
             "display_id": mc.display_id,
             "vd_preset": mc.vd_preset,
-            "clicked": clicked,
+            "status": "checked_in" if verified else ("not_found" if not prep.get("found") else "click_not_registered"),
+            "clicked": clicked_text,
+            "target_day": target_day,
+            "method_used": method_used,
+            "verified_checked": verified,
+            "points_delta": delta,
             "before_points": dom_before.get("points"),
             "after": dom_after,
             "battery_percent": get_battery_level(args.adb, status=st),
