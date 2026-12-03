@@ -188,6 +188,37 @@ CAPTCHA_RE = re.compile(
     re.IGNORECASE,
 )
 
+INTERACTIVE_DAILY_RE = re.compile(r"问答|测验|quiz|poll|投票|选择", re.IGNORECASE)
+PUZZLE_DAILY_RE = re.compile(r"puzzle|拼图|imagepuzzle", re.IGNORECASE)
+QUEST_PROMO_RE = re.compile(
+    r"discord|nitro|spotify|game\s*pass|sea\s*of\s*thieves|seaofthieves|盗贼之海|explore_with_bing|sweepstakes|抽奖",
+    re.IGNORECASE,
+)
+
+
+def is_promo_quest(url: str, text: str = "") -> bool:
+    """Return True for third-party promo or sweepstakes-only quests without explicit +N point rewards."""
+    if re.search(r"\+\d+", text or ""):
+        return False
+    combined = f"{url or ''} {text or ''}"
+    return bool(QUEST_PROMO_RE.search(combined))
+
+
+def parse_ready_to_claim_points(text: str):
+    """Extract numeric ready-to-claim points from English/Chinese/Edge Auto-Translate button text."""
+    s = re.sub(r"\s+", " ", text or "").strip()
+    if not s:
+        return None
+    m = re.search(
+        r"(?:ready\s*to\s*claim|准备认领|准备领取|可领取|领取奖励|claim\s*bonus)[^\d]{0,12}(\d{1,3}(?:,\d{3})*|\d+)",
+        s,
+        re.IGNORECASE,
+    )
+    if m:
+        return int(m.group(1).replace(",", ""))
+    m2 = re.search(r"\b(\d{1,3}(?:,\d{3})*|\d+)\b", s)
+    return int(m2.group(1).replace(",", "")) if m2 else None
+
 
 def resolve_token(adb_serial: str) -> str:
     env_tok = os.environ.get("AGENT_TOKEN", "").strip()
@@ -675,17 +706,30 @@ def parse_earn_snapshot(mc: MCPClient, tid: str, open_modal: bool = True) -> dic
             return /(?:^|[\\s\\d])(?:已完成|Completed)(?:[\\s.,!]|$)|(?:^|[\\s\\d])完成(?:\\s*$)/i.test(flatText);
           }}
 
-          // Extract "Explore on Bing / 在必应上浏览 / 在必应上探索" activated cards
+          // Extract "Explore on Bing / 在必应上浏览 / 在必应上探索" activated cards, Keep earning cards, and Quests
           const exploreCards = [];
           const dailyCards = [];
+          const questCards = [];
+          const seenQuests = new Set();
           const allLinks = Array.from(document.querySelectorAll("a"));
           const reAct = /已激活|Activated/i;
           const reTomorrow = /明天解锁|Unlocks tomorrow/i;
+          const reQuestPromo = /discord|nitro|spotify|game\\s*pass|sea\\s*of\\s*thieves|seaofthieves|盗贼之海|explore_with_bing|sweepstakes|抽奖/i;
           for (const a of allLinks) {{
             const t = (a.innerText || "").replace(/\\s+/g, " ").trim();
             if (!t || t.length > 220) continue;
             const href = a.getAttribute("href") || "";
             const done = isCardDone(a, t);
+            if (href.includes("/earn/quest/")) {{
+              const fullQ = href.startsWith("/") ? ("https://rewards.bing.com" + href) : href;
+              if (!seenQuests.has(fullQ)) {{
+                seenQuests.add(fullQ);
+                const hasPts = /\\+\\d+/.test(t);
+                const isPromo = !hasPts && reQuestPromo.test(fullQ + " " + t);
+                questCards.push({{text: t, href: fullQ, done, hasPoints: hasPts, isPromo}});
+              }}
+              continue;
+            }}
             if (reAct.test(t) && !done && !reTomorrow.test(t)) {{
               exploreCards.push({{text: t, href}});
             }} else if (/\\+\\d+/.test(t) && !done && !reTomorrow.test(t) && !reAct.test(t)) {{
@@ -722,6 +766,7 @@ def parse_earn_snapshot(mc: MCPClient, tid: str, open_modal: bool = True) -> dic
             dailyProgress: (idxDaily >= 0 && idxDaily + 1 < lines.length) ? lines[idxDaily + 1] : null,
             exploreCards,
             dailyCards,
+            questCards,
             breakdownText,
           }};
         }})()
@@ -1104,52 +1149,189 @@ def complete_dashboard_daily_set(mc: MCPClient, tid: str) -> tuple:
     return done, manual
 
 
-def complete_earn_quests(mc: MCPClient, tid: str) -> dict:
-    """Activate and click unlocked Bing quest/punch-card steps on mobile Edge."""
-    mc.cdp(tid, "Page.navigate", {"url": "https://rewards.bing.com/earn"})
-    time.sleep(2.8)
-    quest_urls = mc.eval_js(
-        tid,
-        """
-        (() => {
-          const root = document.querySelector("#quests") || document;
-          const seen = new Set();
-          const out = [];
-          for (const a of Array.from(root.querySelectorAll("a[href]"))) {
-            const raw = a.getAttribute("href") || "";
-            if (!raw.includes("/earn/quest/")) continue;
-            const full = raw.startsWith("/") ? ("https://rewards.bing.com" + raw) : raw;
-            if (seen.has(full)) continue;
-            seen.add(full);
-            out.push(full);
-          }
-          return out.slice(0, 8);
-        })()
-        """,
-    ) or []
-    steps_done = 0
-    for q_url in quest_urls:
-        clicked = set()
-        for _ in range(6):
-            mc.cdp(tid, "Page.navigate", {"url": q_url})
-            time.sleep(2.6)
-            candidates = mc.eval_js(
+def wait_rewards_page_hydrated(mc: MCPClient, tid: str, url: str, path_substr: str, marker_regex: str, timeout_sec: float = 10.0) -> bool:
+    """Navigate to a Microsoft Rewards SPA page and wait until hydrated (avoiding premature empty reads)."""
+    mc.cdp(tid, "Page.navigate", {"url": url})
+    time.sleep(1.5)
+    deadline = time.monotonic() + timeout_sec
+    while time.monotonic() < deadline:
+        chk = mc.eval_js(
+            tid,
+            f"""
+            (() => {{
+              const raw = document.body ? document.body.innerText : "";
+              const onPath = location.pathname.includes({json.dumps(path_substr)});
+              const re = new RegExp({json.dumps(marker_regex)}, "i");
+              return {{
+                ready: document.readyState,
+                onPath,
+                hydrated: onPath && raw.length > 120 && re.test(raw),
+              }};
+            }})()
+            """,
+        ) or {}
+        if chk.get("ready") == "complete" and chk.get("hydrated"):
+            time.sleep(0.5)
+            return True
+        if not chk.get("onPath"):
+            mc.cdp(tid, "Page.navigate", {"url": url})
+            time.sleep(1.2)
+            continue
+        time.sleep(0.6)
+    return False
+
+
+def complete_earn_daily_cards(mc: MCPClient, tid: str, cards: list) -> tuple[list, list]:
+    """Click uncompleted Keep earning / daily activity cards (+5/+10/+15) on /earn.
+
+    Matches uncompleted anchors by exact href first (tie-breaking by title hint when multiple cards
+    share an href, such as two /spotlight/imagepuzzle cards), resilient to Edge Auto-Translate.
+    Interactive quizzes/polls are never blindly clicked; image puzzles are opened once (zero penalty)
+    and flagged in interactive_tasks if still uncompleted afterwards.
+    """
+    clicked_done = []
+    interactive_tasks = []
+    puzzles_tried = []
+
+    for card in cards or []:
+        txt = card.get("text") or ""
+        href = card.get("href") or ""
+        if "/earn/quest/" in href:
+            continue
+        if INTERACTIVE_DAILY_RE.search(txt):
+            interactive_tasks.append({"text": txt, "href": href, "reason": "interactive_quiz_or_poll"})
+            continue
+
+        is_puzzle = bool(PUZZLE_DAILY_RE.search(txt) or PUZZLE_DAILY_RE.search(href))
+        title_hint = txt.split(" ")[0][:16] if txt else ""
+        if "/earn" not in (mc.eval_js(tid, "location.href") or ""):
+            wait_rewards_page_hydrated(
+                mc,
                 tid,
-                """
+                "https://rewards.bing.com/earn",
+                "/earn",
+                r"Keep earning|日常任务|继续赚取|Explore on Bing|在必应上浏览|在必应上探索",
+                timeout_sec=10.0,
+            )
+
+        clicked = mc.eval_js(
+            tid,
+            f"""
+            (() => {{
+              const wantHref = {json.dumps(href)};
+              const hint = {json.dumps(title_hint)}.toLowerCase();
+              function isDone(el, flat) {{
+                const lines = (el.innerText || "").split("\\n").map(s => s.trim()).filter(Boolean);
+                if (lines.some(l => /^(已完成|完成|Completed)$/i.test(l))) return true;
+                return /(?:^|[\\s\\d])(?:已完成|Completed)(?:[\\s.,!]|$)|(?:^|[\\s\\d])完成(?:\\s*$)/i.test(flat);
+              }}
+              const candidates = [];
+              for (const a of Array.from(document.querySelectorAll("a[href]"))) {{
+                const flat = (a.innerText || "").replace(/\\s+/g, " ").trim();
+                if (!flat || isDone(a, flat)) continue;
+                const aHref = a.getAttribute("href") || "";
+                const hrefMatch = Boolean(wantHref) && aHref === wantHref;
+                const hintMatch = Boolean(hint) && flat.toLowerCase().includes(hint);
+                if (hrefMatch && hintMatch) candidates.push({{score: 3, el: a}});
+                else if (hrefMatch) candidates.push({{score: 2, el: a}});
+                else if (hintMatch && /\\+\\d+/.test(flat)) candidates.push({{score: 1, el: a}});
+              }}
+              candidates.sort((a, b) => b.score - a.score);
+              const pick = candidates[0] ? candidates[0].el : null;
+              if (!pick) return false;
+              pick.removeAttribute("target");
+              pick.scrollIntoView({{block: "center"}});
+              pick.click();
+              return true;
+            }})()
+            """,
+        )
+        if not clicked and href.startswith("https://www.bing.com/"):
+            mc.cdp(tid, "Page.navigate", {"url": href})
+            clicked = True
+        if clicked:
+            time.sleep(5.5)
+            clicked_done.append(txt[:80])
+            if is_puzzle:
+                puzzles_tried.append({"text": txt, "href": href})
+
+    if puzzles_tried:
+        post = parse_earn_snapshot(mc, tid, open_modal=False)
+        still_open = post.get("dailyCards") or []
+        for pcard in puzzles_tried:
+            p_href = pcard.get("href") or ""
+            p_head = (pcard.get("text") or "").split(" ")[0].lower()
+            still_present = any(
+                (c.get("href") == p_href)
+                or (p_head and p_head in (c.get("text") or "").lower())
+                for c in still_open
+            )
+            if still_present:
+                interactive_tasks.append(
+                    {
+                        "text": pcard["text"],
+                        "href": p_href,
+                        "reason": "image_puzzle_requires_manual_solve",
+                    }
+                )
+    return clicked_done, interactive_tasks
+
+
+def complete_earn_quests(mc: MCPClient, tid: str) -> dict:
+    """Activate and click unlocked point-bearing Bing quest/punch-card steps on mobile Edge.
+
+    Skips third-party promo / sweepstakes-only quests (Spotify, Discord Nitro, Sea of Thieves,
+    Explore with Bing raffle) unless the quest card explicitly advertises +N points.
+    """
+    snap = parse_earn_snapshot(mc, tid, open_modal=False)
+    quest_cards = snap.get("questCards") or []
+    skipped_promo = []
+    target_quests = []
+    for qc in quest_cards:
+        q_url = qc.get("href") or ""
+        q_txt = qc.get("text") or ""
+        if qc.get("done"):
+            continue
+        if qc.get("isPromo") or is_promo_quest(q_url, q_txt):
+            skipped_promo.append({"url": q_url, "title": q_txt[:80]})
+            continue
+        target_quests.append({"url": q_url, "title": q_txt[:100]})
+
+    steps_done = 0
+    details = []
+    for q in target_quests[:6]:
+        q_url = q["url"]
+        clicked = set()
+        q_clicks = []
+        before_status = ""
+        after_status = ""
+        for _ in range(6):
+            wait_rewards_page_hydrated(mc, tid, q_url, "/earn/quest/", r"任务|tasks?|活动|activities|状态|status", timeout_sec=8.0)
+            info = mc.eval_js(
+                tid,
+                r"""
                 (() => {
                   const scope = document.querySelector("main") || document.body;
-                  if (!scope) return [];
-                  const forbid = /discord|nitro|spotify|game\\s*pass|sea\\s*of\\s*thieves|盗贼之海|购买|下单|支付|install|download|下载应用|安装/i;
+                  if (!scope) return {status: "", candidates: []};
+                  const raw = scope.innerText || "";
+                  const sm = raw.match(/(\d+\s*\/\s*\d+\s*(?:任务|tasks?))/i);
+                  const status = sm ? sm[1].replace(/\s+/g, " ") : "";
+                  const forbid = /discord|nitro|spotify|game\s*pass|sea\s*of\s*thieves|seaofthieves|盗贼之海|购买|下单|支付|install|download|下载应用|安装/i;
                   const actRe = /activate|start|begin|激活|开始|立即开始|开启/i;
+                  function isElDone(el, label) {
+                    const lines = (el.innerText || "").split("\n").map(s => s.trim()).filter(Boolean);
+                    if (lines.some(l => /^(已完成|完成|Completed)$/i.test(l))) return true;
+                    return /(?:^|[\s\d])(?:已完成|Completed)(?:[\s.,!]|$)|(?:^|[\s\d])完成(?:\s*$)/i.test(label);
+                  }
                   const out = [];
                   for (const el of Array.from(scope.querySelectorAll("a[href], button"))) {
                     const r = el.getBoundingClientRect();
                     if (r.width <= 0 || r.height <= 0) continue;
                     if (el.getAttribute("aria-disabled") === "true" || el.disabled) continue;
                     const href = el.getAttribute("href") || "";
-                    const label = ((el.innerText || "") + " " + (el.getAttribute("aria-label") || "")).replace(/\\s+/g, " ").trim();
-                    if (!label || /已完成|completed/i.test(label) || forbid.test(label) || forbid.test(href)) continue;
-                    if (href.includes("rwgbopen=1") || href.includes("/apps/rewards")) continue;
+                    const label = ((el.innerText || "") + " " + (el.getAttribute("aria-label") || "")).replace(/\s+/g, " ").trim();
+                    if (!label || isElDone(el, label) || forbid.test(label) || forbid.test(href)) continue;
+                    if (href.includes("rwgbopen=1") || href.includes("/apps/rewards") || href.includes("/redeem")) continue;
                     const isRewardsHost = href.includes("rewards.bing.com") || href.startsWith("/");
                     if (!href || isRewardsHost) {
                       if (actRe.test(label)) {
@@ -1161,10 +1343,14 @@ def complete_earn_quests(mc: MCPClient, tid: str) -> dict:
                       out.push({key: href, href, label: label.slice(0, 80), isAct: false});
                     }
                   }
-                  return out;
+                  return {status, candidates: out};
                 })()
                 """,
-            ) or []
+            ) or {}
+            if not before_status:
+                before_status = info.get("status") or ""
+            after_status = info.get("status") or after_status
+            candidates = info.get("candidates") or []
             chosen = next((c for c in candidates if c["key"] not in clicked), None)
             if not chosen:
                 break
@@ -1191,79 +1377,257 @@ def complete_earn_quests(mc: MCPClient, tid: str) -> dict:
                 )
                 if ok:
                     steps_done += 1
-                    time.sleep(3.2)
+                    q_clicks.append(chosen["label"])
+                    time.sleep(3.5)
             elif chosen.get("href"):
                 mc.cdp(tid, "Page.navigate", {"url": chosen["href"]})
                 steps_done += 1
-                time.sleep(4.2)
-    return {"found": len(quest_urls), "steps_done": steps_done}
+                q_clicks.append(chosen["label"])
+                time.sleep(4.5)
+
+        if q_clicks:
+            wait_rewards_page_hydrated(mc, tid, q_url, "/earn/quest/", r"任务|tasks?|活动|activities|状态|status", timeout_sec=8.0)
+            after_info = mc.eval_js(
+                tid,
+                r"""
+                (() => {
+                  const raw = (document.querySelector("main") || document.body)?.innerText || "";
+                  const sm = raw.match(/(\d+\s*\/\s*\d+\s*(?:任务|tasks?))/i);
+                  return sm ? sm[1].replace(/\s+/g, " ") : "";
+                })()
+                """,
+            ) or ""
+            if after_info:
+                after_status = after_info
+        details.append(
+            {
+                "url": q_url,
+                "title": q["title"],
+                "before_status": before_status,
+                "after_status": after_status,
+                "clicked": q_clicks,
+                "note": "advanced" if (after_status and before_status and after_status != before_status) else ("cooldown_24h_or_locked" if not q_clicks else "clicked_check_24h_cooldown"),
+            }
+        )
+    return {
+        "found": len(target_quests),
+        "skipped_promo": len(skipped_promo),
+        "steps_done": steps_done,
+        "details": details,
+    }
 
 
-def claim_dashboard_bonus(mc: MCPClient, tid: str) -> str:
-    """Open and claim any ready-to-claim bonus points panel on Dashboard or Earn."""
+def read_dashboard_ready_to_claim(mc: MCPClient, tid: str, page_url: str = "https://rewards.bing.com/dashboard") -> dict:
+    """Read-only inspection of the 'Ready to claim' / '准备认领' bonus button on /dashboard or /earn."""
+    path_sub = "/dashboard" if "/dashboard" in page_url else "/earn"
+    wait_rewards_page_hydrated(
+        mc,
+        tid,
+        page_url,
+        path_sub,
+        r"Available points|可用积分|Dashboard|仪表盘|Earn|赚取|Ready to claim|准备认领|准备领取",
+        timeout_sec=10.0,
+    )
+    info = mc.eval_js(
+        tid,
+        r"""
+        (() => {
+          const re = /ready\s*to\s*claim|可领取|准备领取|准备认领|领取奖励|claim\s*bonus/i;
+          for (const el of Array.from(document.querySelectorAll("button, a, [role=button]"))) {
+            const r = el.getBoundingClientRect();
+            if (r.width <= 0 || r.height <= 0) continue;
+            const txt = ((el.innerText || "") + " " + (el.getAttribute("aria-label") || "")).replace(/\s+/g, " ").trim();
+            if (re.test(txt)) {
+              return {
+                found: true,
+                text: txt,
+                disabled: el.getAttribute("aria-disabled") === "true" || Boolean(el.disabled),
+                rect: {x: r.left, y: r.top, w: r.width, h: r.height},
+              };
+            }
+          }
+          return {found: false, text: "", disabled: false, rect: null};
+        })()
+        """,
+    ) or {"found": False, "text": "", "disabled": False, "rect": None}
+    info["page_url"] = page_url
+    info["ready_points"] = parse_ready_to_claim_points(info.get("text") or "") if info.get("found") else 0
+    return info
+
+
+def claim_dashboard_bonus(mc: MCPClient, tid: str) -> dict:
+    """Open and claim any ready-to-claim bonus points panel on Dashboard or Earn.
+
+    Supports English ('Ready to claim' / 'Claim') and Chinese / Edge Auto-Translate
+    ('准备认领' / '准备领取' / '可领取' / '主张' / '认领' / '领取').
+    Skips clicking when ready_points == 0, and verifies post-click state.
+    """
     for page_url in ("https://rewards.bing.com/dashboard", "https://rewards.bing.com/earn"):
-        mc.cdp(tid, "Page.navigate", {"url": page_url})
-        time.sleep(2.6)
+        before = read_dashboard_ready_to_claim(mc, tid, page_url=page_url)
+        if not before.get("found"):
+            continue
+        ready_pts = before.get("ready_points")
+        if ready_pts == 0 or before.get("disabled"):
+            return {
+                "status": "none_available",
+                "page_url": page_url,
+                "before_ready": ready_pts or 0,
+                "after_ready": ready_pts or 0,
+                "trigger_text": before.get("text", ""),
+                "claimed_button": "",
+            }
+
         opened = mc.eval_js(
             tid,
-            """
+            r"""
             (() => {
-              const re = /ready\\s*to\\s*claim|可领取|准备领取|领取奖励|claim\\s*bonus/i;
+              const re = /ready\s*to\s*claim|可领取|准备领取|准备认领|领取奖励|claim\s*bonus/i;
               for (const el of Array.from(document.querySelectorAll("button, a, [role=button]"))) {
                 const r = el.getBoundingClientRect();
                 if (r.width <= 0 || r.height <= 0) continue;
                 if (el.getAttribute("aria-disabled") === "true" || el.disabled) continue;
-                const txt = ((el.innerText || "") + " " + (el.getAttribute("aria-label") || "")).replace(/\\s+/g, " ").trim();
+                const txt = ((el.innerText || "") + " " + (el.getAttribute("aria-label") || "")).replace(/\s+/g, " ").trim();
                 if (re.test(txt)) {
                   el.scrollIntoView({block: "center"});
+                  const nr = el.getBoundingClientRect();
                   el.click();
-                  return true;
+                  return {ok: true, rect: {x: nr.left, y: nr.top, w: nr.width, h: nr.height}};
                 }
               }
-              return false;
+              return {ok: false};
             })()
             """,
-        )
-        if not opened:
+        ) or {}
+        if not opened.get("ok"):
             continue
-        time.sleep(1.8)
-        claimed = mc.eval_js(
+        time.sleep(2.0)
+
+        claim_pick = mc.eval_js(
             tid,
-            """
+            r"""
             (() => {
-              const containers = Array.from(document.querySelectorAll("[role=dialog], [aria-modal=true], aside, section"));
+              const containers = Array.from(document.querySelectorAll("[role=dialog], [aria-modal=true], aside, section, main"));
               const root = containers.length ? containers : [document.body];
-              const exactRe = /^(claim|claim\\s*bonus|claim\\s*points|领取|立即领取|领取积分)$/i;
-              const looseRe = /claim|领取/i;
-              const skipRe = /ready\\s*to\\s*claim|可领取|close|关闭|dismiss|account|账户/i;
+              const exactRe = /^(claim(\s*(now|bonus|points|all|\d+))?|领取|立即领取|领取积分|领取奖励|认领|立即认领|主张)$/i;
+              const looseRe = /claim|领取|认领|主张/i;
+              const skipRe = /ready\s*to\s*claim|可领取|准备领取|准备认领|close|关闭|dismiss|account|账户|redeem|兑换/i;
               let fallback = null;
               for (const box of root) {
-                for (const el of Array.from(box.querySelectorAll("button, [role=button]"))) {
+                for (const el of Array.from(box.querySelectorAll("button, a[role=button], [role=button]"))) {
                   const r = el.getBoundingClientRect();
                   if (r.width <= 0 || r.height <= 0) continue;
                   if (el.getAttribute("aria-disabled") === "true" || el.disabled) continue;
-                  const txt = ((el.innerText || "") + " " + (el.getAttribute("aria-label") || "")).replace(/\\s+/g, " ").trim();
+                  const txt = ((el.innerText || "") + " " + (el.getAttribute("aria-label") || "")).replace(/\s+/g, " ").trim();
                   if (!txt || skipRe.test(txt)) continue;
                   if (exactRe.test(txt)) {
+                    el.scrollIntoView({block: "center"});
+                    const nr = el.getBoundingClientRect();
                     el.click();
-                    return true;
+                    return {clicked: true, text: txt, rect: {x: nr.left, y: nr.top, w: nr.width, h: nr.height}};
                   }
                   if (!fallback && looseRe.test(txt)) fallback = el;
                 }
               }
               if (fallback) {
+                fallback.scrollIntoView({block: "center"});
+                const nr = fallback.getBoundingClientRect();
+                const txt = ((fallback.innerText || "") + " " + (fallback.getAttribute("aria-label") || "")).replace(/\s+/g, " ").trim();
                 fallback.click();
-                return true;
+                return {clicked: true, text: txt, rect: {x: nr.left, y: nr.top, w: nr.width, h: nr.height}};
               }
-              return false;
+              return {clicked: false, text: "", rect: null};
             })()
             """,
-        )
-        if claimed:
-            time.sleep(1.5)
-            return "claimed"
-        return "panel_opened"
-    return "none_available"
+        ) or {}
+
+        # If a dialog didn't show a claim button, retry opening with real CDP mouse click once
+        if not claim_pick.get("clicked") and opened.get("rect"):
+            cdp_click_rect(mc, tid, opened["rect"])
+            time.sleep(2.0)
+            claim_pick = mc.eval_js(
+                tid,
+                r"""
+                (() => {
+                  const containers = Array.from(document.querySelectorAll("[role=dialog], [aria-modal=true], aside, section, main"));
+                  const root = containers.length ? containers : [document.body];
+                  const exactRe = /^(claim(\s*(now|bonus|points|all|\d+))?|领取|立即领取|领取积分|领取奖励|认领|立即认领|主张)$/i;
+                  const looseRe = /claim|领取|认领|主张/i;
+                  const skipRe = /ready\s*to\s*claim|可领取|准备领取|准备认领|close|关闭|dismiss|account|账户|redeem|兑换/i;
+                  let fallback = null;
+                  for (const box of root) {
+                    for (const el of Array.from(box.querySelectorAll("button, a[role=button], [role=button]"))) {
+                      const r = el.getBoundingClientRect();
+                      if (r.width <= 0 || r.height <= 0) continue;
+                      if (el.getAttribute("aria-disabled") === "true" || el.disabled) continue;
+                      const txt = ((el.innerText || "") + " " + (el.getAttribute("aria-label") || "")).replace(/\s+/g, " ").trim();
+                      if (!txt || skipRe.test(txt)) continue;
+                      if (exactRe.test(txt)) {
+                        el.scrollIntoView({block: "center"});
+                        const nr = el.getBoundingClientRect();
+                        el.click();
+                        return {clicked: true, text: txt, rect: {x: nr.left, y: nr.top, w: nr.width, h: nr.height}};
+                      }
+                      if (!fallback && looseRe.test(txt)) fallback = el;
+                    }
+                  }
+                  if (fallback) {
+                    fallback.scrollIntoView({block: "center"});
+                    const nr = fallback.getBoundingClientRect();
+                    const txt = ((fallback.innerText || "") + " " + (fallback.getAttribute("aria-label") || "")).replace(/\s+/g, " ").trim();
+                    fallback.click();
+                    return {clicked: true, text: txt, rect: {x: nr.left, y: nr.top, w: nr.width, h: nr.height}};
+                  }
+                  return {clicked: false, text: "", rect: null};
+                })()
+                """,
+            ) or {}
+
+        if claim_pick.get("clicked"):
+            time.sleep(2.2)
+            after = read_dashboard_ready_to_claim(mc, tid, page_url=page_url)
+            after_pts = after.get("ready_points") if after.get("found") else 0
+            # If JS click didn't decrement ready_points, retry via real CDP mouse click
+            if ready_pts is not None and after_pts is not None and after_pts >= ready_pts and claim_pick.get("rect"):
+                cdp_click_rect(mc, tid, claim_pick["rect"])
+                time.sleep(2.2)
+                after = read_dashboard_ready_to_claim(mc, tid, page_url=page_url)
+                after_pts = after.get("ready_points") if after.get("found") else 0
+            return {
+                "status": "claimed",
+                "page_url": page_url,
+                "before_ready": ready_pts,
+                "after_ready": after_pts,
+                "trigger_text": before.get("text", ""),
+                "claimed_button": claim_pick.get("text", ""),
+            }
+        # Re-check in case clicking the trigger directly claimed without opening a modal
+        after = read_dashboard_ready_to_claim(mc, tid, page_url=page_url)
+        after_pts = after.get("ready_points") if after.get("found") else 0
+        if ready_pts and (after_pts is None or after_pts < ready_pts):
+            return {
+                "status": "claimed",
+                "page_url": page_url,
+                "before_ready": ready_pts,
+                "after_ready": after_pts,
+                "trigger_text": before.get("text", ""),
+                "claimed_button": "direct_trigger",
+            }
+        return {
+            "status": "panel_opened",
+            "page_url": page_url,
+            "before_ready": ready_pts,
+            "after_ready": after_pts,
+            "trigger_text": before.get("text", ""),
+            "claimed_button": "",
+        }
+    return {
+        "status": "none_available",
+        "page_url": "",
+        "before_ready": 0,
+        "after_ready": 0,
+        "trigger_text": "",
+        "claimed_button": "",
+    }
 
 
 def run_edge_all(mc: MCPClient, args) -> dict:
@@ -1304,35 +1668,10 @@ def run_edge_all(mc: MCPClient, args) -> dict:
     mc.cdp(tid, "Page.navigate", {"url": "https://rewards.bing.com/earn"})
     time.sleep(3.0)
 
-    # 1. Click non-interactive daily cards (+5/+10/+15)
-    interactive_re = re.compile(r"问答|测验|quiz|poll|投票|选择", re.IGNORECASE)
-    for card in before["dailyCards"]:
-        txt = card["text"]
-        if interactive_re.search(txt):
-            report["interactive_tasks"].append(card)
-            continue
-        title_hint = txt.split(" ")[0][:16]
-        # Ensure we are on /earn before clicking
-        if "/earn" not in (mc.eval_js(tid, "location.href") or ""):
-            mc.cdp(tid, "Page.navigate", {"url": "https://rewards.bing.com/earn"})
-            time.sleep(3.0)
-        clicked = mc.eval_js(
-            tid,
-            f"""
-            (() => {{
-              const hint = {json.dumps(title_hint)};
-              const el = Array.from(document.querySelectorAll("a")).find(a => a.innerText && a.innerText.includes(hint));
-              if (!el) return false;
-              el.removeAttribute("target");
-              el.scrollIntoView({{block: "center"}});
-              el.click();
-              return true;
-            }})()
-            """,
-        )
-        if clicked:
-            time.sleep(5.5)
-            report["daily_clicked"].append(txt[:60])
+    # 1. Click non-interactive daily cards (+5/+10/+15) & check image puzzles
+    daily_clicked, daily_interactive = complete_earn_daily_cards(mc, tid, before["dailyCards"])
+    report["daily_clicked"].extend(daily_clicked)
+    report["interactive_tasks"].extend(daily_interactive)
 
     # 2. Complete activated "Explore on Bing" cards (navigate each card.href + entity queries, with retry)
     if before["exploreCards"]:
@@ -1352,9 +1691,11 @@ def run_edge_all(mc: MCPClient, args) -> dict:
             res = do_bing_search(mc, tid, alt_q, wait_sec=args.search_interval)
             report["explore_done"].append({"card": txt_c[:60], "href": card.get("href", ""), "query": alt_q, "retry": True, "title": res["title"][:40]})
 
-    # 2b. Complete Quests (punch cards) & claim Bonus panel on mobile Edge
+    # 2b. Complete Quests (point-bearing punch cards) & claim Bonus panel on mobile Edge
     report["quests"] = complete_earn_quests(mc, tid)
-    report["bonus_status"] = claim_dashboard_bonus(mc, tid)
+    bonus_res = claim_dashboard_bonus(mc, tid)
+    report["bonus_status"] = bonus_res.get("status", "none_available")
+    report["bonus_detail"] = bonus_res
 
     # 3. Check Bing Search cap (skipped by default because NAS handles paced US-workday searches)
     mid = parse_earn_snapshot(mc, tid, open_modal=True)
@@ -1419,6 +1760,100 @@ def run_edge_all(mc: MCPClient, args) -> dict:
         "bingSearch": f"{after['bingSearchCurrent']}/{after['bingSearchCap']}",
     }
     return report
+
+
+def run_edge_extras(mc: MCPClient, args) -> dict:
+    """Sweep or audit remaining non-search extra points on Edge:
+    1) /earn Keep earning click cards (+10/+5) & puzzle detection (Mid-week puzzle +5)
+    2) /earn point-bearing Monthly Punch Card Quests (+50, 1 step per 24h)
+    3) /dashboard Ready to claim bonus (+5, etc.)
+    """
+    st = require_guard_active(mc)
+    battery = get_battery_level(args.adb, status=st)
+    tid = ensure_edge_target(mc)
+    audit_only = bool(getattr(args, "audit_only", False))
+
+    before = parse_earn_snapshot(mc, tid, open_modal=False)
+    report = {
+        "mode": "audit_only" if audit_only else "claim",
+        "display_id": mc.display_id,
+        "vd_preset": mc.vd_preset,
+        "battery_percent": battery,
+        "target_id": tid,
+        "before": {
+            "availablePoints": before["availablePoints"],
+            "todayPoints": before["todayPoints"],
+            "dailyProgress": before["dailyProgress"],
+            "exploreProgress": before["exploreProgress"],
+        },
+        "ready_to_claim": {},
+        "keep_earning_cards": [],
+        "point_quests": [],
+        "skipped_promo_quests": [],
+        "daily_clicked": [],
+        "interactive_tasks": [],
+        "quests": {},
+        "bonus_status": "",
+        "bonus_detail": {},
+    }
+    if before["hasCaptcha"] or before["needLogin"]:
+        report["stopped_reason"] = "captcha_or_login_required"
+        return report
+
+    for card in before.get("dailyCards") or []:
+        txt = card.get("text") or ""
+        href = card.get("href") or ""
+        kind = (
+            "interactive_quiz"
+            if INTERACTIVE_DAILY_RE.search(txt)
+            else ("puzzle" if (PUZZLE_DAILY_RE.search(txt) or PUZZLE_DAILY_RE.search(href)) else "click_card")
+        )
+        report["keep_earning_cards"].append({"kind": kind, "text": txt, "href": href})
+
+    for qc in before.get("questCards") or []:
+        if qc.get("done"):
+            continue
+        if qc.get("isPromo") or is_promo_quest(qc.get("href", ""), qc.get("text", "")):
+            report["skipped_promo_quests"].append({"text": qc.get("text", ""), "href": qc.get("href", "")})
+        else:
+            report["point_quests"].append({"text": qc.get("text", ""), "href": qc.get("href", "")})
+
+    ready_info = read_dashboard_ready_to_claim(mc, tid, page_url="https://rewards.bing.com/dashboard")
+    report["ready_to_claim"] = {
+        "found": ready_info.get("found", False),
+        "ready_points": ready_info.get("ready_points", 0),
+        "text": ready_info.get("text", ""),
+    }
+
+    if audit_only:
+        return report
+
+    # Step 1: Claim Keep earning non-interactive click cards (+10/+5) & check puzzles
+    daily_clicked, daily_interactive = complete_earn_daily_cards(mc, tid, before.get("dailyCards") or [])
+    report["daily_clicked"] = daily_clicked
+    report["interactive_tasks"] = daily_interactive
+
+    # Step 2: Advance point-bearing Monthly Punch Card Quests (+50)
+    report["quests"] = complete_earn_quests(mc, tid)
+
+    # Step 3: Claim Dashboard Ready to claim bonus (+5, etc.)
+    bonus_res = claim_dashboard_bonus(mc, tid)
+    report["bonus_status"] = bonus_res.get("status", "none_available")
+    report["bonus_detail"] = bonus_res
+
+    after = parse_earn_snapshot(mc, tid, open_modal=False)
+    report["after"] = {
+        "availablePoints": after["availablePoints"],
+        "todayPoints": after["todayPoints"],
+        "dailyProgress": after["dailyProgress"],
+        "exploreProgress": after["exploreProgress"],
+    }
+    return report
+
+
+def cmd_edge_extras(mc: MCPClient, args):
+    report = run_edge_extras(mc, args)
+    print(json.dumps(report, ensure_ascii=False, indent=2))
 
 
 def cmd_edge_all(mc: MCPClient, args):
@@ -2327,6 +2762,9 @@ def main():
     p_edge.add_argument("--search-interval", type=float, default=6.0)
     p_edge.add_argument("--with-search", action="store_true", help="Also run Bing search loop on mobile (off by default; NAS handles paced searches)")
 
+    p_extras = sub.add_parser("edge-extras", help="Claim or audit extra non-search points: Keep earning cards (+10/+5), point-bearing Monthly Punch Cards (+50), and Dashboard Ready to claim bonus")
+    p_extras.add_argument("--audit-only", action="store_true", help="Read-only inventory of remaining non-search points (zero clicks, consumes no points)")
+
     sub.add_parser("bing-check", help="Check Bing App Rewards panel (0-screenshot CDP when live, else screenshots)")
     p_ci = sub.add_parser("bing-checkin", help="Tap Bing App daily check-in (0-screenshot CDP when live)")
     p_ci.add_argument("--day", type=int, default=0, help="Optional Day 1-7 slot override (0=auto detect)")
@@ -2358,6 +2796,7 @@ def main():
         "status": cmd_status,
         "daily": cmd_daily,
         "edge-all": cmd_edge_all,
+        "edge-extras": cmd_edge_extras,
         "bing-check": cmd_bing_check,
         "bing-checkin": cmd_bing_checkin,
         "bing-read": cmd_bing_read,

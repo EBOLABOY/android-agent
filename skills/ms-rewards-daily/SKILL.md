@@ -4,7 +4,7 @@ description: >-
   小米 13 微软积分（Microsoft Rewards）每日全自动离屏任务执行技能。
   当用户要求“刷微软积分”、“做今日 Rewards 任务”、“跑一下 Edge 和 Bing 积分”、“执行每日积分任务”时激活此技能。
   通过手机端 android-agent MCP Server（127.0.0.1:8765，经 SSH 隧道直连）在隐藏虚拟屏（默认 balanced 720×1600@300dpi，零打扰主屏、息屏/锁屏可跑）内联动 Edge CDP 与 Bing App WebView CDP，
-  单次会话自动完成 Dashboard Daily Set 每日三件套、日常任务、在必应上浏览、打孔卡与奖励领取、Bing App 每日签入及按需补齐阅读以赚取（30/30）。
+  单次会话自动完成 Dashboard Daily Set 每日三件套、Keep earning 额外积分卡（点击卡 + 拼图卡识别）、在必应上浏览、月度积分打孔卡（+50）与 Dashboard Ready to claim 奖励领取、Bing App 每日签入及按需补齐阅读以赚取（30/30）。
 ---
 
 # Microsoft Rewards 每日积分自动化技能（小米 13 · 虚拟屏静默版）
@@ -62,17 +62,45 @@ python3 /root/android-agent/scripts/daily_all.py
 `daily` 自动依次完成：
 1. **Edge CDP（`rewards.bing.com/dashboard` & `/earn`）**：
    - Daily Set 每日三件套：链接卡（+10）、真实 CDP 坐标穿透 Shadow DOM 完成每日投票（+10）与极速问答（+30）；遇到计对错的 `This or That (+50)` 自动中止盲点并输出到 `edge.interactive_tasks`。
-   - 日常任务卡片、`在必应上浏览` 已激活卡片（含高优先级领域词典 + 重试）、非促销打孔卡 Quests、`Ready to claim` 奖励面板领取。
+   - `/earn`「Keep earning / 日常任务」额外积分卡（如 `+10` 点击卡、`+5` 拼图卡）、`在必应上浏览` 已激活卡片（短词领域词典 + 重试）、月度积分打孔卡 Quests（`+50`，跳过第三方促销/抽奖）、Dashboard `Ready to claim / 准备认领` 奖励面板领取。
 2. **Bing App 每日签入（0 截屏 WebView CDP）**：
-   - 自动下拉刷新消除缓存，若当日未签入则点击 `.check-in-card` 完成签入；已签入自动跳过。
+   - 自动下拉刷新消除缓存，精准限定在「签入 / Check in」`.check-in-template` 区域完成当日签入并复查状态；已签入自动跳过。
 3. **Bing App 按需阅读以赚取（`30/30`）**：
    - 根据签入后 DOM 读取的 `readToEarn` 实时进度自动计算缺口篇数（例如 `21/30` 只读 3 篇，`30/30` 直接跳过），通过 Shadow DOM 只点 `/ar-` 纯文字新闻并快速滑底。
+
+---
+
+### Step 1.5：额外非搜索积分专项巡检与领取（`edge-extras`）
+
+除每日搜索、Daily Set、在必应上浏览、Bing 签入与阅读外，以下 **3 类额外非搜索积分**可随时单独巡检或一键补领（以上逻辑也已完整内置于 `edge-all` 与 `daily`）：
+
+| 积分来源 | 页面路径 | 典型分值与规则 | 脚本自动处理方式 |
+| --- | --- | --- | --- |
+| **① Ready to claim 奖励** | `/dashboard`（或 `/earn`） | 如 `+5`（签到/活动待认领奖励） | 同时兼容英文 `Ready to claim / Claim` 与 Edge 自动翻译 `准备认领 / 认领 / 主张`；数值为 `0` 时自动跳过；点击后等待并复查数值归零。 |
+| **② Keep earning 额外卡片** | `/earn` | 点击卡（如 `Kelp guardians +10`、`Mangrove magic +10`）；拼图卡（如 `Mid-week puzzle +5`，`/spotlight/imagepuzzle`） | 仅筛选未完成锚点，按精确 `href` 优先匹配（不受页面自动翻译影响），打开并停留 5.5 秒入账；拼图卡无答错惩罚，打开复查后若仍未入账则归入 `interactive_tasks`（`image_puzzle_requires_manual_solve`），提示人工滑动完成拼图。 |
+| **③ 月度积分打孔卡 Quests** | `/earn/quest/...` | 如 `December trends to explore`（`+50`，共 5 步，每步间隔 24 小时解锁） | 自动识别带 `+N` 积分奖励的打孔卡，推进当日已解锁步骤并复查进度（`2/5 -> 3/5`）；自动跳过第三方促销/纯抽奖任务（`Spotify`、`Discord Nitro`、`Sea of Thieves`、`Explore with Bing` 抽奖）。 |
+
+**推荐操作步骤（隐藏虚拟屏静默执行）**：
+
+```bash
+# 1) 只读巡检当前还剩哪些未领的非搜索积分（0 点击，不消耗任何积分）
+python3 /root/.agents/skills/ms-rewards-daily/scripts/rewards_runner.py edge-extras --audit-only
+
+# 2) 一键离屏领取上述 3 类额外非搜索积分（Keep earning 点击卡 + 月度打孔卡解锁步骤 + Ready to claim）
+python3 /root/.agents/skills/ms-rewards-daily/scripts/rewards_runner.py edge-extras
+```
+
+> **人工介入提示**：
+> - 若 `edge-extras` 输出的 `interactive_tasks` 中包含 `Mid-week puzzle (+5)`（`reason: "image_puzzle_requires_manual_solve"`），说明该拼图卡需在手机 Edge 或 Bing 中手动滑动拼图完成。
+> - 月度打孔卡（`+50`）受微软 **24 小时冷却**限制（`note: "cooldown_24h_or_locked"`），每天运行一次 `daily` 或 `edge-extras` 推进 1 步，满 `5/5` 即自动到账 `+50`。
 
 ### Step 2：分步调试与交互式问答（按需）
 
 ```bash
 # 单独运行各子模块（均默认在隐藏虚拟屏运行，加 --physical-display 可切主屏）
 python3 /root/.agents/skills/ms-rewards-daily/scripts/rewards_runner.py edge-all
+python3 /root/.agents/skills/ms-rewards-daily/scripts/rewards_runner.py edge-extras --audit-only
+python3 /root/.agents/skills/ms-rewards-daily/scripts/rewards_runner.py edge-extras
 python3 /root/.agents/skills/ms-rewards-daily/scripts/rewards_runner.py bing-check
 python3 /root/.agents/skills/ms-rewards-daily/scripts/rewards_runner.py bing-checkin
 python3 /root/.agents/skills/ms-rewards-daily/scripts/rewards_runner.py bing-read --count 10
