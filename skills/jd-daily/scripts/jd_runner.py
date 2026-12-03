@@ -77,6 +77,12 @@ def resolve_token(adb_serial: str) -> str:
     return json.loads(out)["bearer_token"]
 
 
+VD_PRESETS = {
+    "balanced": (720, 1600, 300),
+    "eco": (540, 1200, 220),
+    "hd": (1080, 2400, 440),
+}
+
 DISPLAY_SCOPED_TOOLS = {
     "phone_screenshot",
     "phone_tap",
@@ -103,12 +109,13 @@ class MCPClient:
         self._init()
 
     @contextmanager
-    def virtual_display(self, enabled: bool, width: int = 1080, height: int = 2400, dpi: int = 440):
+    def virtual_display(self, enabled: bool, preset: str = "balanced"):
         if not enabled or self.display_id > 0:
             yield self.display_id
             return
         require_guard_active(self)
-        info = self.call_json("phone_vdisplay_create", {"width": width, "height": height, "dpi": dpi})
+        w, h, dpi = VD_PRESETS.get(preset, VD_PRESETS["balanced"])
+        info = self.call_json("phone_vdisplay_create", {"preset": preset, "width": w, "height": h, "dpi": dpi})
         did = int(info["display_id"])
         self.display_id = did
         self._launched_on_vd.clear()
@@ -1515,7 +1522,8 @@ def main():
     p = argparse.ArgumentParser(description="Xiaomi 13 JD daily automation via WebView CDP")
     p.add_argument("--host", default=DEFAULT_HOST)
     p.add_argument("--adb", default=DEFAULT_ADB)
-    p.add_argument("--virtual-display", action="store_true", help="Run silently in a hidden offscreen VirtualDisplay (1080x2400) without disturbing Display #0")
+    p.add_argument("--virtual-display", action="store_true", help="Run silently in a hidden offscreen VirtualDisplay without disturbing Display #0")
+    p.add_argument("--vd-preset", choices=["balanced", "eco", "hd"], default="balanced", help="VirtualDisplay resolution preset: balanced (720x1600@300, default), eco (540x1200@220), hd (1080x2400@440)")
     p.add_argument("--display-id", type=int, default=0, help="Reuse an existing display_id (0=main screen)")
     sub = p.add_subparsers(dest="cmd", required=True)
 
@@ -1556,7 +1564,7 @@ def main():
         "review-all": cmd_review_all,
     }
     use_vd = bool(args.virtual_display) and args.cmd != "status"
-    with mc.virtual_display(enabled=use_vd, width=1080, height=2400, dpi=440):
+    with mc.virtual_display(enabled=use_vd, preset=args.vd_preset):
         dispatch[args.cmd](mc, args)
 
 

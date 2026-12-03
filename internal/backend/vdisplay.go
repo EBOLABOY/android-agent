@@ -76,16 +76,17 @@ func (m *vdisplayManager) Create(ctx context.Context, width, height, dpi int) (V
 		height = 1600
 	}
 	if dpi <= 0 {
-		dpi = 320
+		dpi = 300
 	}
 
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
 	if m.info.Active && m.cmd != nil {
-		// Verify existing helper is still alive
-		if resp, err := m.roundTripLocked(ctx, map[string]any{"cmd": "ping"}); err == nil && resp.OK && resp.DisplayID > 0 {
-			return m.info, nil
+		if m.info.Width == width && m.info.Height == height && m.info.DPI == dpi {
+			if resp, err := m.roundTripLocked(ctx, map[string]any{"cmd": "ping"}); err == nil && resp.OK && resp.DisplayID > 0 {
+				return m.info, nil
+			}
 		}
 		m.stopLocked()
 	}

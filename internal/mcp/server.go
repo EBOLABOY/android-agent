@@ -28,7 +28,7 @@ import (
 
 const (
 	ServerName          = "android-scaffold"
-	ServerVersion       = "1.4.0"
+	ServerVersion       = "1.4.1"
 	DefaultProtoVersion = "2025-03-26"
 	mcpSessionTTL       = 2 * time.Hour
 
@@ -784,9 +784,16 @@ func (s *Server) callTool(ctx context.Context, name string, args map[string]any)
 
 	switch name {
 	case "phone_vdisplay_create":
-		w := getInt(args, "width", 720)
-		h := getInt(args, "height", 1600)
-		dpi := getInt(args, "dpi", 320)
+		defW, defH, defDPI := 720, 1600, 300
+		switch strings.ToLower(strings.TrimSpace(getString(args, "preset", ""))) {
+		case "eco":
+			defW, defH, defDPI = 540, 1200, 220
+		case "hd":
+			defW, defH, defDPI = 1080, 2400, 440
+		}
+		w := getInt(args, "width", defW)
+		h := getInt(args, "height", defH)
+		dpi := getInt(args, "dpi", defDPI)
 		info, err := s.backend.CreateVirtualDisplay(ctx, w, h, dpi)
 		if err != nil {
 			return textErrorResult(err.Error())
@@ -1457,13 +1464,14 @@ func toolDefinitions() []map[string]any {
 		},
 		{
 			"name":        "phone_vdisplay_create",
-			"description": "Create a hidden offscreen VirtualDisplay (OWN_DISPLAY_GROUP + ALWAYS_UNLOCKED + DESTROY_CONTENT_ON_REMOVAL) so apps can run silently in the background without disturbing Display #0 (works even when the physical screen is off/locked). Returns display_id.",
+			"description": "Create a hidden offscreen VirtualDisplay (OWN_DISPLAY_GROUP + ALWAYS_UNLOCKED + DESTROY_CONTENT_ON_REMOVAL) so apps can run silently in the background without disturbing Display #0. Defaults to balanced 720x1600 @ 300dpi (1:1 with screenshot_width, 56% less GPU/RAM than 1080p); supports preset='eco' (540x1200 @ 220dpi) or 'hd' (1080x2400 @ 440dpi).",
 			"inputSchema": map[string]any{
 				"type": "object",
 				"properties": map[string]any{
-					"width":  map[string]any{"type": "integer", "description": "Virtual display width in pixels (default 720)"},
-					"height": map[string]any{"type": "integer", "description": "Virtual display height in pixels (default 1600)"},
-					"dpi":    map[string]any{"type": "integer", "description": "Virtual display density DPI (default 320)"},
+					"preset": map[string]any{"type": "string", "enum": []string{"balanced", "eco", "hd"}, "description": "Resolution preset: balanced (720x1600@300, default), eco (540x1200@220, ultra-light), hd (1080x2400@440)"},
+					"width":  map[string]any{"type": "integer", "description": "Optional custom width override"},
+					"height": map[string]any{"type": "integer", "description": "Optional custom height override"},
+					"dpi":    map[string]any{"type": "integer", "description": "Optional custom density DPI override"},
 				},
 			},
 		},

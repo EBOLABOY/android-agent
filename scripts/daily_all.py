@@ -71,6 +71,7 @@ def main():
     p.add_argument("--skip-jd", action="store_true")
     p.add_argument("--with-search", action="store_true", help="Also run Bing search on mobile (default skips search, handled by NAS)")
     p.add_argument("--virtual-display", action="store_true", help="Run silently in hidden offscreen VirtualDisplay without disturbing Display #0")
+    p.add_argument("--vd-preset", choices=["balanced", "eco", "hd"], default="balanced", help="VirtualDisplay resolution preset: balanced (720x1600@300), eco (540x1200@220), hd (1080x2400@440)")
     p.add_argument("--search-interval", type=float, default=6.0)
     p.add_argument("--jd-browse-sec", type=float, default=8.5)
     args = p.parse_args()
@@ -78,7 +79,7 @@ def main():
     t_start = time.monotonic()
     common = ["--host", args.host, "--adb", args.adb]
     if args.virtual_display:
-        common.append("--virtual-display")
+        common.extend(["--virtual-display", "--vd-preset", args.vd_preset])
     results = []
     aborted_reason = None
 
