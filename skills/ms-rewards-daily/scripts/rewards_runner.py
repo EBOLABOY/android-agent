@@ -113,53 +113,75 @@ SEARCH_QUERY_POOL = [
     "电饭煲柴火饭和快煮模式区别",
 ]
 
-# Mapping from "Explore on Bing" card keywords (Chinese/English) to reliable Bing search queries
-# NOTE: Place specific domain rules (cruise/flights/plans/insurance/loans) BEFORE generic "优惠/deals"!
+# Mapping from "Explore on Bing" card keywords (Chinese/English) to concise Bing search queries.
+# NOTE: Bing Explore rewards short core-concept queries (1-3 words); overly long/specific queries fail to credit.
+# Place specific domain rules (streaming/cruise/cars/promo/furniture/flights/plans/insurance/loans) BEFORE generic "优惠/deals"!
 EXPLORE_TOPIC_RULES = [
     (r"词汇|单词|含义|词义|词典|vocabulary|meaning\s+of\s+a\s+word|definition|dictionary|synonym", "serendipity definition"),
-    (r"现在几点|时区|时间区域|what\s+time|time\s*zone|world\s+clock", "what time is it in Tokyo"),
-    (r"汇率|货币|兑换率|currency|exchange\s+rate|convert.*usd", "usd to jpy exchange rate today"),
-    (r"计算器|换算|单位转换|calculator|convert\s+units", "100 fahrenheit to celsius"),
-    (r"床垫|睡得更好|睡眠|失眠|mattress|sleep\s+better|insomnia", "best memory foam mattress reviews"),
-    (r"经济|通胀|利率|economy|inflation|gdp", "us inflation rate latest report"),
-    (r"优惠码|折扣|省钱|coupon|promo\s+code|save\s+more", "best online shopping coupon codes"),
-    (r"附近.*活动|活动.*附近|演出|音乐会|events\s+near\s+me|concert|festival", "upcoming weekend events near me"),
-    (r"天文|太空|宇宙|行星|space|astronomy|planet|nasa", "james webb space telescope latest discoveries"),
-    (r"历史|博物馆|history|historical|museum", "history of the silk road"),
-    (r"外语|学英语|学日语|language|learn\s+spanish|learn\s+french", "common japanese phrases for travelers"),
+    (r"现在几点|时区|时间区域|what\s+time|time\s*zone|world\s+clock", "Tokyo time"),
+    (r"汇率|货币|兑换率|currency|exchange\s+rate|convert.*usd", "usd to jpy"),
+    (r"计算器|换算|单位转换|calculator|convert\s+units", "fahrenheit to celsius"),
+    (r"床垫|睡得更好|睡眠|失眠|mattress|sleep\s+better|insomnia", "memory foam mattress"),
+    (r"经济|通胀|利率|economy|inflation|gdp", "us inflation rate"),
+    (r"优惠码|折扣码|立即节省更多|节省更多|省钱|coupon|promo\s*code|save\s+more", "promo codes"),
+    (r"流媒体|观看.*喜欢.*视频|观看.*视频|追剧|streaming|stream\s+shows?|watch\s+your\s+favorite", "streaming service"),
+    (r"汽车|新车|二手车|上路吧|hit\s+the\s+road|\bcars?\b|vehicle|suv", "new car deals"),
+    (r"家居|家具|升级.*空间|园艺|装修|upgrade.*space|home\s+decor|garden|furniture|kitchen", "furniture"),
+    (r"附近.*活动|活动.*附近|演出|音乐会|events\s+near\s+me|concert|festival", "events near me"),
+    (r"天文|太空|宇宙|行星|outer\s+space|space\s+(?:exploration|telescope|mission|station)|astronomy|planet|nasa", "space telescope"),
+    (r"历史|博物馆|history|historical|museum", "silk road history"),
+    (r"外语|学英语|学日语|language|learn\s+spanish|learn\s+french", "learn japanese phrases"),
     (r"video\s*games?|videogames?|gaming|电子游戏|主机游戏|电竞|游戏", "Minecraft"),
-    (r"邮轮|启航|cruise", "best caribbean cruise deals and destinations"),
-    (r"航班|机票|短途旅行|假期|flight|travel|trip|vacation", "flights from Los Angeles to Tokyo"),
-    (r"保险|insurance", "best auto and home insurance plans"),
-    (r"贷款|loan|mortgage", "compare personal and student loan rates"),
-    (r"美容|护发|香氛|护肤|beauty|haircare|fragrance|skincare", "best skincare and fragrance gift sets"),
-    (r"手机套餐|通话|短信|cell phone|phone plan|wireless plan", "best unlimited cell phone plans comparison"),
-    (r"网络套餐|宽带|internet plan|broadband|wifi plan", "compare high speed home internet plans"),
-    (r"餐厅|美食|做饭|晚饭|restaurant|dining|dinner|food", "best local restaurants near me"),
-    (r"食谱|做菜|recipe|cook", "easy healthy weeknight dinner recipes"),
-    (r"天气|weather|forecast", "weather forecast this week"),
-    (r"酒店|住宿|hotel", "best boutique hotels in kyoto"),
-    (r"汽车|新车|二手车|car|vehicle|suv", "best hybrid suv fuel economy comparison"),
-    (r"电影|影院|movie|cinema|showtime", "top rated movies playing in theaters"),
-    (r"体育|运动|足球|篮球|比赛|sports?|football|basketball|soccer|nba|nfl", "NBA standings and schedule today"),
-    (r"书籍|阅读|小说|图书|books?|reading|novel|author", "best selling fiction books this year"),
-    (r"宠物|猫|狗|pets?|dog|cat|puppy", "best healthy dog food brands"),
-    (r"电脑|数码|电子产品|laptop|tablet|headphone|camera|electronics|tech", "best noise cancelling headphones review"),
-    (r"家居|家具|园艺|装修|home|garden|furniture|kitchen", "minimalist living room furniture ideas"),
-    (r"工作|求职|简历|job|career|resume", "remote software engineer jobs"),
-    (r"健身|锻炼|workout|fitness|exercise", "home strength training workout routine"),
-    (r"歌词|歌曲|音乐|lyrics|song|music", "Shape of You Ed Sheeran lyrics"),
-    (r"翻译|translate", "translate good morning to japanese"),
-    (r"股市|股票|finance|stock|market", "sp 500 index performance today"),
-    (r"健康|症状|health|wellness|vitamin", "daily stretching routine benefits"),
-    (r"鞋|服装|fashion|shoes|sneakers", "best running shoes for daily training"),
-    (r"购物|清单|优惠|shopping|deals|discount", "best shopping deals on wireless headphones"),
+    (r"邮轮|启航|起航|cruise", "best caribbean cruise deals and destinations"),
+    (r"航班|机票|短途旅行|假期|flight|travel|trip|vacation", "cheap flights"),
+    (r"保险|insurance", "auto insurance"),
+    (r"贷款|loan|mortgage", "personal loan rates"),
+    (r"美容|护发|香氛|护肤|beauty|haircare|fragrance|skincare", "skincare products"),
+    (r"手机套餐|通话|短信|cell phone|phone plan|wireless plan", "cell phone plans"),
+    (r"网络套餐|宽带|internet plan|broadband|wifi plan", "home internet plans"),
+    (r"餐厅|美食|做饭|晚饭|restaurant|dining|dinner|food", "restaurants near me"),
+    (r"食谱|做菜|recipe|cook", "dinner recipes"),
+    (r"天气|weather|forecast", "weather forecast"),
+    (r"酒店|住宿|hotel", "hotels in kyoto"),
+    (r"电影|影院|movie|cinema|showtime", "movies in theaters"),
+    (r"体育|运动|足球|篮球|比赛|sports?|football|basketball|soccer|nba|nfl", "NBA standings"),
+    (r"书籍|阅读|小说|图书|books?|reading|novel|author", "bestselling books"),
+    (r"宠物|猫|狗|pets?|dog|cat|puppy", "dog food"),
+    (r"电脑|数码|电子产品|laptop|tablet|headphone|camera|electronics|tech", "wireless headphones"),
+    (r"工作|求职|简历|job|career|resume", "remote jobs"),
+    (r"健身|锻炼|workout|fitness|exercise", "home workout"),
+    (r"歌词|歌曲|音乐|lyrics|song|music", "Shape of You lyrics"),
+    (r"翻译|translate", "english to japanese"),
+    (r"股市|股票|finance|stock|market", "sp 500 index"),
+    (r"健康|症状|health|wellness|vitamin", "stretching exercises"),
+    (r"鞋|服装|fashion|shoes|sneakers", "running shoes"),
+    (r"购物|清单|优惠|shopping|deals|discount", "shopping deals"),
 ]
 
 EXPLORE_BOILERPLATE_RE = re.compile(
-    r"在必应上?搜索|在必应上浏览|已激活|\+\d+|以找到|最适合您需求的|explore\s+on\s+bing|search\s+on\s+bing|find\s+out\s+about|learn\s+about|\bexplore\b|\bdiscover\b",
+    r"在(?:必应|Bing)上?(?:搜索|浏览|探索)|"
+    r"查看|找到|寻找|比较|了解|探索|发现|预订|选购|有关|关于|最新的|最佳|最优|价格最优|最适合(?:您|你)(?:需求)?的|以找到|立即|更多|选项|"
+    r"已激活|已完成|明天解锁|\+\d+|"
+    r"explore\s+on\s+bing|search\s+on\s+bing|search\s+bing\s+for|find\s+out\s+about|learn\s+(?:more\s+)?about|"
+    r"check\s+out|compare\s+the|find\s+the|get\s+the|see\s+the|your\s+needs|"
+    r"\b(?:explore|discover|browse|activated|completed|latest|best)\b",
     re.IGNORECASE,
 )
+
+EXPLORE_FALLBACK_STOPWORDS = {
+    "a", "an", "the", "and", "or", "for", "of", "to", "in", "on", "at", "by", "with", "from", "about",
+    "your", "you", "our", "their", "this", "that", "these", "those", "is", "are", "be", "can", "will",
+    "find", "search", "bing", "see", "get", "check", "compare", "learn", "more", "most", "top", "great",
+    "right", "now", "today", "way", "ways", "options", "option", "info", "information", "guide", "tips",
+    "的", "地", "得", "和", "与", "及", "或", "在", "上", "中", "为", "以", "来", "去", "吧", "您", "你", "我",
+}
+
+EXPLORE_ALT_QUERY_MAP = {
+    "new car deals": "car deals",
+    "promo codes": "coupon codes",
+    "furniture": "home furniture",
+    "streaming service": "streaming platforms",
+}
 
 CAPTCHA_RE = re.compile(
     r"安全验证|滑块验证|拖动滑块|人机验证|请完成安全验证|请完成验证|captcha|verify you are human|are you a robot|human verification",
@@ -712,26 +734,59 @@ def parse_earn_snapshot(mc: MCPClient, tid: str, open_modal: bool = True) -> dic
     return data
 
 
+def _extract_short_explore_fallback(card_text: str, max_terms: int = 3) -> str:
+    """Strip instructional boilerplate from card_text and distill 1-3 core nouns/terms (never appending 'guide')."""
+    cleaned = EXPLORE_BOILERPLATE_RE.sub(" ", card_text or "")
+    # Remove standalone point badges like "10" and split on punctuation / Chinese conjunctions
+    cleaned = re.sub(r"(?:^|\s)\d+(?:\s|$)", " ", cleaned)
+    parts = re.split(r"[\s,，。.!！?？:：;；/、\-—–()（）\[\]【】\"'“”‘’|｜]+|(?:和|与|及|的|地|得)", cleaned)
+    terms = []
+    seen = set()
+    for p in parts:
+        tok = p.strip()
+        if not tok or len(tok) < 2:
+            continue
+        low = tok.lower()
+        if low in EXPLORE_FALLBACK_STOPWORDS or low in seen:
+            continue
+        # Trim overly long unsegmented CJK clauses to the leading/trailing core phrase (<=6 chars)
+        if re.search(r"[\u4e00-\u9fff]", tok) and len(tok) > 6:
+            tok = tok[-6:]
+            low = tok.lower()
+            if low in seen:
+                continue
+        seen.add(low)
+        terms.append(tok)
+        if len(terms) >= max_terms:
+            break
+    if not terms:
+        return "travel deals"
+    return " ".join(terms[:max_terms])
+
+
 def map_explore_query(card_text: str) -> str:
     for pattern, query in EXPLORE_TOPIC_RULES:
-        if re.search(pattern, card_text, re.IGNORECASE):
+        if re.search(pattern, card_text or "", re.IGNORECASE):
             return query
-    # Fallback: strip boilerplate phrases and use remaining descriptive words
-    cleaned = EXPLORE_BOILERPLATE_RE.sub(" ", card_text or "")
-    cleaned = re.sub(r"\s+", " ", cleaned).strip()
-    return cleaned[:48] if len(cleaned) >= 3 else "popular travel destinations"
+    return _extract_short_explore_fallback(card_text, max_terms=3)
 
 
 def alt_explore_query(card_text: str) -> str:
     if re.search(r"歌词|lyrics|song", card_text or "", re.IGNORECASE):
         return "周杰伦 稻香 歌词"
     if re.search(r"video\s*games?|videogames?|gaming|电子游戏|主机游戏|电竞|游戏", card_text or "", re.IGNORECASE):
-        return "Elden Ring gameplay and reviews"
-    cleaned = EXPLORE_BOILERPLATE_RE.sub(" ", card_text or "")
-    cleaned = re.sub(r"\s+", " ", cleaned).strip()
-    if len(cleaned) >= 3:
-        return cleaned[:36] + " guide"
-    return map_explore_query(card_text)
+        return "Elden Ring"
+    primary = map_explore_query(card_text)
+    if primary in EXPLORE_ALT_QUERY_MAP:
+        return EXPLORE_ALT_QUERY_MAP[primary]
+    short_fb = _extract_short_explore_fallback(card_text, max_terms=2)
+    if short_fb and short_fb.lower() != primary.lower():
+        return short_fb
+    # Drop leading modifier word if primary has >=3 words (e.g. "home internet plans" -> "internet plans")
+    words = primary.split()
+    if len(words) >= 3:
+        return " ".join(words[1:3])
+    return primary
 
 
 def resolve_explore_url(href: str) -> str:
