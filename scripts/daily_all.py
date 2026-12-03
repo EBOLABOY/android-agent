@@ -27,7 +27,7 @@ if not JD_RUNNER.exists():
     JD_RUNNER = ROOT / "skills" / "jd-daily" / "scripts" / "jd_runner.py"
 
 STOP_TEXT_RE = re.compile(
-    r"guard\s+is\s+not\s+active|guard\s+blocked|captcha|verify\s+you\s+are\s+human|human\s+verification|安全验证|滑块验证|拖动滑块|人机验证|请完成安全验证",
+    r"guard\s+is\s+not\s+active|guard\s+blocked|main_display_conflict|captcha|verify\s+you\s+are\s+human|human\s+verification|安全验证|滑块验证|拖动滑块|人机验证|请完成安全验证",
     re.IGNORECASE,
 )
 

@@ -444,9 +444,9 @@ func (b *ShellBackend) LaunchAppOnDisplay(ctx context.Context, pkg string, displ
 
 	var args []string
 	if component != "" {
-		args = []string{"start", "--display", strconv.Itoa(displayID), "-a", "android.intent.action.MAIN", "-c", "android.intent.category.LAUNCHER", "-n", component}
+		args = []string{"start", "--display", strconv.Itoa(displayID), "--activity-exclude-from-recents", "-a", "android.intent.action.MAIN", "-c", "android.intent.category.LAUNCHER", "-n", component}
 	} else {
-		args = []string{"start", "--display", strconv.Itoa(displayID), "-a", "android.intent.action.MAIN", "-c", "android.intent.category.LAUNCHER", pkg}
+		args = []string{"start", "--display", strconv.Itoa(displayID), "--activity-exclude-from-recents", "-a", "android.intent.action.MAIN", "-c", "android.intent.category.LAUNCHER", pkg}
 	}
 	startOut, startErr := exec.CommandContext(cctx, "/system/bin/am", args...).CombinedOutput()
 	if startErr != nil {
@@ -467,7 +467,7 @@ func (b *ShellBackend) OpenDeepLinkOnDisplay(ctx context.Context, uri, pkg strin
 	cctx, cancel := b.withTimeout(ctx)
 	defer cancel()
 
-	args := []string{"start", "--display", strconv.Itoa(displayID), "-a", "android.intent.action.VIEW", "-d", uri}
+	args := []string{"start", "--display", strconv.Itoa(displayID), "--activity-exclude-from-recents", "-a", "android.intent.action.VIEW", "-d", uri}
 	if p := strings.TrimSpace(pkg); p != "" {
 		if !stopPkgRe.MatchString(p) {
 			return fmt.Errorf("invalid package name %q", p)
@@ -484,22 +484,48 @@ func (b *ShellBackend) OpenDeepLinkOnDisplay(ctx context.Context, uri, pkg strin
 func parseForegroundForDisplay(activitiesDump string, displayID int) (ForegroundInfo, bool) {
 	header := fmt.Sprintf("Display #%d ", displayID)
 	inDisplay := false
+	inFreeform := false
+	var fallback ForegroundInfo
+	hasFallback := false
 	for _, line := range strings.Split(activitiesDump, "\n") {
 		trim := strings.TrimSpace(line)
+		// Global summary lines appear after all Display sections; do not attribute them to the last Display.
+		if strings.HasPrefix(trim, "ResumedActivity:") || strings.HasPrefix(trim, "ActivityTaskSupervisor state:") {
+			if inDisplay {
+				return fallback, hasFallback
+			}
+			continue
+		}
 		if strings.HasPrefix(trim, "Display #") {
+			if inDisplay {
+				return fallback, hasFallback
+			}
 			inDisplay = strings.HasPrefix(trim, header) || trim == fmt.Sprintf("Display #%d", displayID)
+			inFreeform = false
 			continue
 		}
 		if !inDisplay {
 			continue
 		}
-		if strings.Contains(trim, "topResumedActivity=") || strings.Contains(trim, "ResumedActivity:") || strings.Contains(trim, "mResumedActivity:") {
+		if strings.Contains(trim, "mode=freeform") {
+			inFreeform = true
+		} else if strings.Contains(trim, "mode=fullscreen") {
+			inFreeform = false
+		}
+		if strings.Contains(trim, "topResumedActivity=") || strings.HasPrefix(trim, "Resumed:") || strings.Contains(trim, "mResumedActivity:") {
 			if m := fgRecordRe.FindStringSubmatch(trim); len(m) == 3 {
-				return ForegroundInfo{Package: m[1], Activity: m[2]}, true
+				info := ForegroundInfo{Package: m[1], Activity: m[2]}
+				if !inFreeform && strings.Contains(trim, "topResumedActivity=") {
+					return info, true
+				}
+				if !hasFallback {
+					fallback = info
+					hasFallback = true
+				}
 			}
 		}
 	}
-	return ForegroundInfo{}, false
+	return fallback, hasFallback
 }
 
 // ForegroundAppOnDisplay returns the top resumed activity on the requested displayID.

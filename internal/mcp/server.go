@@ -28,7 +28,7 @@ import (
 
 const (
 	ServerName          = "android-scaffold"
-	ServerVersion       = "1.4.2"
+	ServerVersion       = "1.4.3"
 	DefaultProtoVersion = "2025-03-26"
 	mcpSessionTTL       = 2 * time.Hour
 

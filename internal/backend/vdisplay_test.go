@@ -11,10 +11,16 @@ import (
 
 func TestParseForegroundForDisplay(t *testing.T) {
 	dump := `
+  Display #0 (activities from top to bottom):
+    * Task{111 #5459 type=standard mode=freeform}
+      topResumedActivity=ActivityRecord{555 u0 com.server.auditor.ssh.client/.ssh.terminal.TerminalActivity t5459}
+    * Task{222 #5472 type=standard mode=fullscreen}
+      topResumedActivity=ActivityRecord{222 u0 ai.x.grok/.main.GrokActivity t99}
+    Resumed: ActivityRecord{555 u0 com.server.auditor.ssh.client/.ssh.terminal.TerminalActivity t5459}
   Display #3 (activities from top to bottom):
     mResumedActivity: ActivityRecord{111 u0 com.android.settings/.Settings t12}
-  Display #0 (activities from top to bottom):
-    topResumedActivity=ActivityRecord{222 u0 ai.x.grok/.main.GrokActivity t99}
+  Display #8 (activities from top to bottom):
+  ResumedActivity: ActivityRecord{555 u0 com.server.auditor.ssh.client/.ssh.terminal.TerminalActivity t5459}
 `
 	d3, ok := parseForegroundForDisplay(dump, 3)
 	if !ok || d3.Package != "com.android.settings" || d3.Activity != ".Settings" {
@@ -23,6 +29,9 @@ func TestParseForegroundForDisplay(t *testing.T) {
 	d0, ok := parseForegroundForDisplay(dump, 0)
 	if !ok || d0.Package != "ai.x.grok" || d0.Activity != ".main.GrokActivity" {
 		t.Fatalf("unexpected display 0 fg: ok=%v info=%+v", ok, d0)
+	}
+	if d8, ok := parseForegroundForDisplay(dump, 8); ok {
+		t.Fatalf("expected empty display 8 not to inherit global ResumedActivity, got %+v", d8)
 	}
 	if _, ok := parseForegroundForDisplay(dump, 9); ok {
 		t.Fatal("expected display 9 not found")

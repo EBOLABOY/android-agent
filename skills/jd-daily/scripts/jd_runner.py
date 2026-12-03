@@ -117,6 +117,8 @@ class MCPClient:
         self.coord_h = 1600
         self.vd_preset = None
         self._launched_on_vd: set[str] = set()
+        self._last_main_fg_chk: float = 0.0
+        self._active_vd_pkg: str = ""
         self._init()
         if self.display_id > 0:
             self._sync_coord_canvas_from_status()
@@ -175,6 +177,8 @@ class MCPClient:
             self.vd_preset = None
             self.coord_w, self.coord_h = 720, 1600
             self._launched_on_vd.clear()
+            self._active_vd_pkg = ""
+            self._last_main_fg_chk = 0.0
             try:
                 self.call_json("phone_vdisplay_destroy")
                 print(f"[vdisplay] destroyed hidden display_id={did}", file=sys.stderr, flush=True)
@@ -219,11 +223,32 @@ class MCPClient:
             }
         )
 
+    def check_main_display_conflict(self, pkg: str, force: bool = False):
+        """Yield immediately if the user manually opened the same app on Display #0."""
+        if self.display_id <= 0 or not pkg:
+            return
+        now = time.monotonic()
+        if not force and (now - self._last_main_fg_chk) < 2.5:
+            return
+        self._last_main_fg_chk = now
+        try:
+            fg0 = self.call_json("phone_foreground_app", {"display_id": 0})
+            if (fg0.get("package") or "").strip() == pkg:
+                raise RuntimeError(
+                    f"main_display_conflict: user opened {pkg} on Display #0; pausing VirtualDisplay automation to avoid interfering with main screen"
+                )
+        except RuntimeError as e:
+            if "main_display_conflict:" in str(e):
+                raise
+
     def call(self, name: str, args: dict = None) -> dict:
         call_args = dict(args or {})
         if self.display_id > 0 and name in DISPLAY_SCOPED_TOOLS and "display_id" not in call_args:
             if name == "phone_launch_app":
                 pkg = str(call_args.get("package") or "").strip()
+                if pkg:
+                    self.check_main_display_conflict(pkg, force=True)
+                    self._active_vd_pkg = pkg
                 if pkg and pkg not in self._launched_on_vd:
                     try:
                         self.call("phone_stop_app", {"package": pkg})
@@ -231,6 +256,13 @@ class MCPClient:
                     except Exception:
                         pass
                     self._launched_on_vd.add(pkg)
+            elif name == "phone_open_deeplink":
+                pkg = str(call_args.get("package") or "").strip()
+                if pkg:
+                    self.check_main_display_conflict(pkg, force=True)
+                    self._active_vd_pkg = pkg
+            elif name in ("phone_tap", "phone_swipe", "phone_keyevent", "phone_input_text") and self._active_vd_pkg:
+                self.check_main_display_conflict(self._active_vd_pkg)
             call_args["display_id"] = self.display_id
         self.rpc_id += 1
         resp = self._post(
@@ -251,6 +283,7 @@ class MCPClient:
         return json.loads(self.call(name, args)["content"][0]["text"])
 
     def cdp(self, socket: str, target_id: str, method: str, params: dict = None) -> dict:
+        self.check_main_display_conflict(JD_PKG)
         backoffs = (0.6, 1.2, 2.0)
         last_err = None
         for attempt in range(len(backoffs) + 1):
