@@ -1,6 +1,6 @@
 id=android_agent
 name=Android Control Scaffold
-version=v1.4.3
-versionCode=1403
+version=v1.4.4
+versionCode=1404
 author=antigravity
 description=Headless Android Remote-Control Scaffold (On-Demand eBPF TLS Capture, Offscreen VirtualDisplay, SoM Screenshots, 4-Rotation Evdev, WaitFor, Sysfs State, UI Tree, CDP, Guard + Isolated SSH/SFTP)

@@ -1,4 +1,4 @@
-# Android Control Scaffold (`v1.4.3`)
+# Android Control Scaffold (`v1.4.4`)
 
 Headless KernelSU remote-control scaffold for Android (tested on Xiaomi 13 / HyperOS / Android 16).
 
@@ -61,7 +61,7 @@ This runs:
 2. Full host unit & race tests (`go test -v -race ./...`, including `agentd` MCP/backend/guard/CDP and `ksu-sshd` auth/CIDR/loopback-forward tests)
 3. Static `linux/arm64` cross-compilation of `ksu-module/bin/agentd` and `ksu-module/bin/ksu-sshd`
 4. ELF static linkage verification
-5. Flashable KernelSU module packaging (`dist/android-scaffold-v1.4.3.zip`)
+5. Flashable KernelSU module packaging (`dist/android-scaffold-v1.4.4.zip`)
 
 ---
 

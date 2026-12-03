@@ -1,12 +1,12 @@
 ---
 name: xiaomi13-android-ops
 description: >-
-  小米 13 无头 Android 远程控制脚手架（v1.4.3）、隐藏离屏虚拟屏、内核 eBPF TLS 明文抓包与 LSPosed 声明式逆向/调优操作技能。
+  小米 13 无头 Android 远程控制脚手架（v1.4.4）、隐藏离屏虚拟屏、内核 eBPF TLS 明文抓包与 LSPosed 声明式逆向/调优操作技能。
   当用户要求操控小米 13 手机、在虚拟屏后台静默跑任务、抓包分析某 App 联网 API 接口、反编译 APK 或用 LSPosed 隐藏广告/追踪方法/开启 WebView 调试时激活此技能。
   整合 xiaomi13 MCP Server（31 个原子原语，127.0.0.1:8765）、VirtualDisplay（balanced/eco/hd 三档）、eCapture v2.12.0 零证书内核抓包（phone_net_capture）与 tweakctl + jadx + D8 逆向套件。
 ---
 
-# 小米 13 Android 控制、离屏虚拟屏、eBPF 抓包与逆向技能（`v1.4.3`）
+# 小米 13 Android 控制、离屏虚拟屏、eBPF 抓包与逆向技能（`v1.4.4`）
 
 本技能定义操作小米 13（`fuxi`，HyperOS 3 / Android 16 / KernelSU 3.3.1，单模块 `/data/adb/modules/android_agent`）的标准工程工作流，遵循**远程大脑 + 手机端极简原子原语**架构。
 

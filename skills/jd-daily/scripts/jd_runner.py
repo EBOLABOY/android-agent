@@ -223,6 +223,16 @@ class MCPClient:
             }
         )
 
+    def foreground_app(self, display_id: int = None) -> dict:
+        """Query foreground app on the active (or specified) display; treat empty VirtualDisplay as benign empty."""
+        args = {"display_id": display_id} if display_id is not None else {}
+        try:
+            return self.call_json("phone_foreground_app", args) or {}
+        except RuntimeError as e:
+            if "no resumed activity" in str(e).lower():
+                return {"package": "", "activity": ""}
+            raise
+
     def check_main_display_conflict(self, pkg: str, force: bool = False):
         """Yield immediately if the user manually opened the same app on Display #0."""
         if self.display_id <= 0 or not pkg:
@@ -232,7 +242,7 @@ class MCPClient:
             return
         self._last_main_fg_chk = now
         try:
-            fg0 = self.call_json("phone_foreground_app", {"display_id": 0})
+            fg0 = self.foreground_app(display_id=0)
             if (fg0.get("package") or "").strip() == pkg:
                 raise RuntimeError(
                     f"main_display_conflict: user opened {pkg} on Display #0; pausing VirtualDisplay automation to avoid interfering with main screen"
@@ -402,7 +412,7 @@ def ensure_farm_open(mc: MCPClient, adb_serial: str = DEFAULT_ADB) -> dict:
 
     # Fallback: return to MainFrameActivity, tap real 首页 tab (155, 1515; 东东 mascot is at far-left 0..68), then search
     for _ in range(5):
-        fg = mc.call_json("phone_foreground_app")
+        fg = mc.foreground_app()
         if fg.get("package") == JD_PKG and "MainFrameActivity" in (fg.get("activity") or ""):
             break
         if fg.get("package") not in (JD_PKG, "com.server.auditor.ssh.client", ""):
@@ -641,7 +651,7 @@ def return_to_farm_activity(mc: MCPClient, adb_serial: str = DEFAULT_ADB) -> str
     dismissing retention modals (e.g. 看病买药 / 直播 exit popups) that eat hardware BACK.
     """
     for attempt in range(6):
-        fg = mc.call_json("phone_foreground_app")
+        fg = mc.foreground_app()
         pkg = fg.get("package") or ""
         act = fg.get("activity") or ""
         if pkg == JD_PKG and "BabelActivity" in act:
@@ -1104,7 +1114,7 @@ def run_bean_signin(mc: MCPClient, args) -> dict:
                     break
     if not t:
         for _ in range(5):
-            fg = mc.call_json("phone_foreground_app")
+            fg = mc.foreground_app()
             if fg.get("package") == JD_PKG and "MainFrameActivity" in (fg.get("activity") or ""):
                 break
             mc.call("phone_keyevent", {"keycode": "BACK"})
@@ -1247,7 +1257,7 @@ def find_review_center_target(mc: MCPClient):
 def return_to_review_center(mc: MCPClient) -> str:
     """Press BACK until JD's rate-center WebActivity is in the foreground and return its WebView target_id."""
     for attempt in range(7):
-        fg = mc.call_json("phone_foreground_app")
+        fg = mc.foreground_app()
         pkg = fg.get("package") or ""
         act = fg.get("activity") or ""
         t = find_review_center_target(mc)
@@ -1485,7 +1495,7 @@ def point_in_rect(x: int, y: int, rect) -> bool:
 def submit_single_review(mc: MCPClient, adb_serial: str, review_text: str, float_rect) -> dict:
     """Fill and submit the currently open CommentFloorActivity."""
     time.sleep(2.2)
-    fg = mc.call_json("phone_foreground_app")
+    fg = mc.foreground_app()
     if "CommentFloorActivity" not in (fg.get("activity") or ""):
         return {"ok": False, "reason": f"unexpected_activity:{fg.get('activity')}"}
 
@@ -1573,7 +1583,7 @@ def submit_single_review(mc: MCPClient, adb_serial: str, review_text: str, float
     time.sleep(2.4)
 
     # Handle optional confirmation modal ('确认提交') or photo nag modal ('仍要发布'/'直接发布')
-    fg_after = mc.call_json("phone_foreground_app")
+    fg_after = mc.foreground_app()
     if "CommentFloorActivity" in (fg_after.get("activity") or ""):
         xml3 = dump_ui_xml(adb_serial)
         check_captcha(xml3)
@@ -1589,7 +1599,7 @@ def submit_single_review(mc: MCPClient, adb_serial: str, review_text: str, float
             x1, y1, x2, y2 = confirm["bounds"]
             mc.call("phone_tap", {"x": (x1 + x2) // 2, "y": (y1 + y2) // 2, "coord_space": "screen"})
             time.sleep(2.6)
-            fg_after = mc.call_json("phone_foreground_app")
+            fg_after = mc.foreground_app()
 
     ok = "CommentFloorActivity" not in (fg_after.get("activity") or "")
     return {
@@ -1663,7 +1673,7 @@ def cmd_review_all(mc: MCPClient, args):
             # Back out of CommentFloorActivity cleanly (dismissing any '放弃评价/离开' confirm dialog)
             mc.call("phone_keyevent", {"keycode": "BACK"})
             time.sleep(1.0)
-            fg_chk = mc.call_json("phone_foreground_app")
+            fg_chk = mc.foreground_app()
             if "CommentFloorActivity" in (fg_chk.get("activity") or ""):
                 try:
                     x_leave = dump_ui_xml(args.adb)

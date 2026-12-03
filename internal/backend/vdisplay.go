@@ -548,5 +548,6 @@ func (b *ShellBackend) ForegroundAppOnDisplay(ctx context.Context, displayID int
 	if displayID <= 0 {
 		return b.ForegroundApp(ctx)
 	}
-	return ForegroundInfo{}, fmt.Errorf("no resumed activity found on display %d", displayID)
+	// A freshly created or cleared VirtualDisplay has no resumed activity; return a benign empty result.
+	return ForegroundInfo{}, nil
 }

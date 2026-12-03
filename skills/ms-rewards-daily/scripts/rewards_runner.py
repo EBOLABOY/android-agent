@@ -376,6 +376,16 @@ class MCPClient:
             }
         )
 
+    def foreground_app(self, display_id: int = None) -> dict:
+        """Query foreground app on the active (or specified) display; treat empty VirtualDisplay as benign empty."""
+        args = {"display_id": display_id} if display_id is not None else {}
+        try:
+            return self.call_json("phone_foreground_app", args) or {}
+        except RuntimeError as e:
+            if "no resumed activity" in str(e).lower():
+                return {"package": "", "activity": ""}
+            raise
+
     def check_main_display_conflict(self, pkg: str, force: bool = False):
         """Yield immediately if the user manually opened the same app on Display #0 (which reparents the task)."""
         if self.display_id <= 0 or not pkg:
@@ -385,7 +395,7 @@ class MCPClient:
             return
         self._last_main_fg_chk = now
         try:
-            fg0 = self.call_json("phone_foreground_app", {"display_id": 0})
+            fg0 = self.foreground_app(display_id=0)
             if (fg0.get("package") or "").strip() == pkg:
                 raise RuntimeError(
                     f"main_display_conflict: user opened {pkg} on Display #0; pausing VirtualDisplay automation to avoid interfering with main screen"
@@ -1363,7 +1373,7 @@ def cmd_edge_all(mc: MCPClient, args):
 
 def ensure_bing_app(mc: MCPClient):
     cold_launch = mc.display_id > 0 and BING_PKG not in mc._launched_on_vd
-    fg = mc.call_json("phone_foreground_app")
+    fg = mc.foreground_app()
     if cold_launch or fg.get("package") != BING_PKG:
         mc.call("phone_launch_app", {"package": BING_PKG})
         wait_limit = 6.0 if cold_launch else 2.6
@@ -1371,7 +1381,7 @@ def ensure_bing_app(mc: MCPClient):
         time.sleep(1.8)
         while time.monotonic() < deadline:
             try:
-                cur_fg = mc.call_json("phone_foreground_app")
+                cur_fg = mc.foreground_app()
                 if cur_fg.get("package") == BING_PKG:
                     tgts = find_bing_webview_targets(mc)
                     if tgts["feed"] or tgts["rewards"]:
@@ -1829,7 +1839,7 @@ def read_bing_via_cdp(mc: MCPClient, feed_tid: str, count: int, flings: int) -> 
                 continue
             time.sleep(random.uniform(1.5, 2.2))
 
-            fg = mc.call_json("phone_foreground_app")
+            fg = mc.foreground_app()
             pkg = fg.get("package") or ""
             if pkg not in (BING_PKG, "com.server.auditor.ssh.client", ""):
                 external_skips += 1
@@ -1908,7 +1918,7 @@ def run_bing_read(mc: MCPClient, args, count: int = None, skip: int = None, flin
             mc.tap_ref(260, tap_y)
             time.sleep(2.1)
 
-            fg = mc.call_json("phone_foreground_app")
+            fg = mc.foreground_app()
             pkg = fg.get("package") or ""
             if pkg not in ("com.microsoft.bing", "com.server.auditor.ssh.client", ""):
                 external_skips += 1
