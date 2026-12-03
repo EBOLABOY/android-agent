@@ -28,18 +28,18 @@ import (
 
 const (
 	ServerName          = "android-scaffold"
-	ServerVersion       = "1.3.0"
+	ServerVersion       = "1.4.0"
 	DefaultProtoVersion = "2025-03-26"
 	mcpSessionTTL       = 2 * time.Hour
 
-	mcpServerInstructions = `Headless Android remote-control scaffold (30 low-level primitives, zero on-device AI).
+	mcpServerInstructions = `Headless Android remote-control scaffold (31 low-level primitives, zero on-device AI).
 Follow this tiered strategy for maximum speed and lowest risk:
 1. Check phone_status first (includes zero-fork sysfs battery/screen/orientation state, virtual_display state, and guard status). If guard.state != "active", stop immediately and do not force-stop or bypass guarded apps.
 2. Zero-disturbance background execution: call phone_vdisplay_create() to spin up a hidden offscreen VirtualDisplay (returns display_id), then pass display_id to phone_launch_app / phone_open_deeplink / phone_screenshot / phone_tap / phone_swipe / phone_input_text / phone_keyevent so the user's main screen (display 0) stays untouched (even when locked/off). Call phone_vdisplay_destroy() when finished.
 3. Browser/WebView pages (Edge, Bing, JD, etc.): prefer cdp_list_sockets -> cdp_list_targets -> cdp_command (~20ms direct DOM control, zero screenshots).
 4. Native Android UI on main screen: prefer phone_ui_tree (<50ms) + phone_tap_node / phone_scroll_node / phone_tap_and_type. Use phone_screenshot(annotate=true) when visual layout or unlabeled icons are needed (numbered [id] boxes map directly to phone_tap_node), and crop=[x1,y1,x2,y2] for fine details.
-5. Synchronization: after tapping or launching an app, use phone_wait_for(text/gone_text/package/ui_changed) instead of blind sleeps or repeated polling calls.
-6. Safety & privacy: phone_notifications_list redacts OTPs/card numbers by default (pass redact=false only when explicitly needed). Never attempt to bypass CAPTCHAs, biometric prompts, or security verifications—hand back to the user.`
+5. Synchronization & API inspection: use phone_wait_for(text/gone_text/package/ui_changed) instead of blind sleeps; use phone_net_capture(package, duration_sec, launch_on_display) for on-demand, zero-CA eBPF BoringSSL plaintext HTTP inspection (auth headers/tokens are redacted by default).
+6. Safety & privacy: phone_notifications_list and phone_net_capture redact sensitive credentials/OTPs by default. Never attempt to bypass CAPTCHAs, biometric prompts, or security verifications—hand back to the user.`
 )
 
 type Server struct {
@@ -1120,6 +1120,32 @@ func (s *Server) callTool(ctx context.Context, name string, args map[string]any)
 		}
 		return textJSONResult(map[string]any{"count": len(items), "redacted": redact, "notifications": items}, false)
 
+	case "phone_net_capture":
+		pkg := strings.TrimSpace(getString(args, "package", ""))
+		if s.isGuardedPackage(pkg) {
+			return textErrorResult(fmt.Sprintf("package %q is restricted by game-guard", pkg))
+		}
+		redact := true
+		if _, exists := args["redact"]; exists {
+			redact = getBool(args, "redact", true)
+		}
+		launchDisp := -1
+		if v, ok := getIntStrict(args, "launch_on_display"); ok {
+			launchDisp = v
+		}
+		res, err := s.backend.NetCapture(ctx, backend.NetCaptureOptions{
+			Package:         pkg,
+			DurationSec:     getInt(args, "duration_sec", 8),
+			LibSSL:          getString(args, "libssl", ""),
+			MaxEvents:       getInt(args, "max_events", 40),
+			Redact:          redact,
+			LaunchOnDisplay: launchDisp,
+		}, s.guard.IsActionBlocked)
+		if err != nil {
+			return textErrorResult(err.Error())
+		}
+		return textJSONResult(res, false)
+
 	case "phone_foreground_app":
 		displayID := getInt(args, "display_id", 0)
 		info, err := s.backend.ForegroundAppOnDisplay(ctx, displayID)
@@ -1618,6 +1644,21 @@ func toolDefinitions() []map[string]any {
 					"limit":           map[string]any{"type": "integer", "description": "Max notifications returned (default 20, max 100)"},
 					"include_ongoing": map[string]any{"type": "boolean", "description": "Include persistent ongoing notifications (default false)"},
 					"redact":          map[string]any{"type": "boolean", "description": "Mask OTP codes and 15-19 digit card/ID numbers locally (default true)"},
+				},
+			},
+		},
+		{
+			"name":        "phone_net_capture",
+			"description": "On-demand kernel eBPF TLS plaintext capture via eCapture (zero CA cert, zero MITM proxy, works alongside sing-box). Filters to a single package UID, optionally launches the app on a hidden VirtualDisplay (launch_on_display), and returns redacted HTTP request/response summaries.",
+			"inputSchema": map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"package":           map[string]any{"type": "string", "description": "Target Android package name to filter by UID (omit to capture all processes on libssl)"},
+					"duration_sec":      map[string]any{"type": "integer", "description": "Capture duration in seconds (default 8, max 30)"},
+					"libssl":            map[string]any{"type": "string", "description": "Optional libssl.so path (default /apex/com.android.conscrypt/lib64/libssl.so; use /system/lib64/libssl.so for system CLI tools)"},
+					"max_events":        map[string]any{"type": "integer", "description": "Max parsed HTTP events returned (default 40, max 120)"},
+					"redact":            map[string]any{"type": "boolean", "description": "Redact Authorization/Cookie/Token headers, query secrets, and OTPs locally (default true)"},
+					"launch_on_display": map[string]any{"type": "integer", "description": "Optional display_id (>=0) on which to launch package after probes attach (~1.5s)"},
 				},
 			},
 		},

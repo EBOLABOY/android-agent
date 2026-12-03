@@ -42,6 +42,21 @@ chmod 755 "$ROOT_DIR/ksu-module/bin/agentd" \
           "$ROOT_DIR/ksu-module/action.sh" \
           "$ROOT_DIR/ksu-module/customize.sh"
 
+ECAPTURE_VER="${ECAPTURE_VER:-v2.12.0}"
+ECAPTURE_CACHE="$ROOT_DIR/build/cache/ecapture-${ECAPTURE_VER}-android-arm64.tar.gz"
+if [ ! -x "$ROOT_DIR/ksu-module/bin/ecapture" ]; then
+  echo "==> [3.5/5] Fetching eCapture ${ECAPTURE_VER} android-arm64 binary (on-demand eBPF TLS capture)"
+  mkdir -p "$ROOT_DIR/build/cache" "$ROOT_DIR/build/ecapture-unpack"
+  if [ ! -f "$ECAPTURE_CACHE" ]; then
+    curl -fsSL "https://github.com/gojue/ecapture/releases/download/${ECAPTURE_VER}/ecapture-${ECAPTURE_VER}-android-arm64.tar.gz" -o "$ECAPTURE_CACHE"
+  fi
+  tar -xzf "$ECAPTURE_CACHE" -C "$ROOT_DIR/build/ecapture-unpack"
+  EC_SRC="$(find "$ROOT_DIR/build/ecapture-unpack" -type f -name ecapture | head -n 1)"
+  cp -f "$EC_SRC" "$ROOT_DIR/ksu-module/bin/ecapture"
+  chmod 755 "$ROOT_DIR/ksu-module/bin/ecapture"
+  rm -rf "$ROOT_DIR/build/ecapture-unpack"
+fi
+
 echo "==> [4/5] Verifying ARM64 static ELFs"
 for bin in "$ROOT_DIR/ksu-module/bin/agentd" "$ROOT_DIR/ksu-module/bin/ksu-sshd"; do
   file "$bin"

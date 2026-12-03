@@ -6,6 +6,7 @@ lsposed-webview-debug/build/
 *.zip
 ksu-module/bin/agentd
 ksu-module/bin/ksu-sshd
+ksu-module/bin/ecapture
 
 # Runtime secrets, logs, and PID files
 config.json

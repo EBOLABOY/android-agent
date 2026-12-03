@@ -114,6 +114,7 @@ type DeviceBackend interface {
 	TapNode(ctx context.Context, id int) (*UINode, int, int, error)
 	ScrollNode(ctx context.Context, id int, direction string, distance float64, durationMs int) ([4]int, [4]int, error)
 	WaitFor(ctx context.Context, opts WaitOptions, isBlocked func() (bool, string)) (*WaitResult, error)
+	NetCapture(ctx context.Context, opts NetCaptureOptions, isBlocked func() (bool, string)) (*NetCaptureResult, error)
 	CreateVirtualDisplay(ctx context.Context, width, height, dpi int) (VirtualDisplayInfo, error)
 	DestroyVirtualDisplay(ctx context.Context) error
 	VirtualDisplayStatus() VirtualDisplayInfo

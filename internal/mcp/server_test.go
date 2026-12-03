@@ -254,6 +254,19 @@ func (f *fakeBackend) WaitFor(_ context.Context, opts backend.WaitOptions, _ fun
 		UITree:    &backend.UITreeResult{Text: "[1] Button: " + opts.Text},
 	}, nil
 }
+func (f *fakeBackend) NetCapture(_ context.Context, opts backend.NetCaptureOptions, _ func() (bool, string)) (*backend.NetCaptureResult, error) {
+	return &backend.NetCaptureResult{
+		Package:    opts.Package,
+		UID:        10312,
+		LibSSL:     "/apex/com.android.conscrypt/lib64/libssl.so",
+		DurationMs: 1200,
+		Redacted:   opts.Redact,
+		EventCount: 1,
+		Events: []backend.CapturedHTTPEvent{
+			{Direction: "REQ", Method: "GET", Host: "api.example.com", Path: "/v1/items"},
+		},
+	}, nil
+}
 func (f *fakeBackend) Tap(_ context.Context, x, y int) error {
 	f.mu.Lock()
 	f.lastTap = [2]int{x, y}
@@ -499,7 +512,7 @@ func TestMCPScaffoldLifecycleAndPureTools(t *testing.T) {
 		"phone_screenshot", "phone_double_tap", "phone_wait_for", "phone_tap", "phone_long_press", "phone_swipe",
 		"phone_keyevent", "phone_input_text", "phone_clipboard_set", "phone_clipboard_get",
 		"phone_foreground_app", "phone_launch_app", "phone_stop_app", "phone_list_apps", "phone_open_deeplink", "phone_tap_and_type",
-		"post_notification", "phone_notifications_list", "agent_pause", "agent_resume",
+		"post_notification", "phone_notifications_list", "phone_net_capture", "agent_pause", "agent_resume",
 		"cdp_list_sockets", "cdp_status", "cdp_list_targets", "cdp_command",
 	} {
 		if !toolSet[mustHave] {
@@ -708,6 +721,26 @@ func TestMCPScaffoldLifecycleAndPureTools(t *testing.T) {
 	})
 	if strings.Contains(string(body), `"isError":true`) || !strings.Contains(string(body), `\"active\":false`) {
 		t.Fatalf("phone_vdisplay_destroy failed: %s", string(body))
+	}
+
+	// 8. phone_net_capture (works for normal app, blocks guarded banking app)
+	_, body = postMCP(t, ts, tok, sid, map[string]any{
+		"jsonrpc": "2.0",
+		"id":      17,
+		"method":  "tools/call",
+		"params":  map[string]any{"name": "phone_net_capture", "arguments": map[string]any{"package": "com.microsoft.emmx", "duration_sec": 3}},
+	})
+	if strings.Contains(string(body), `"isError":true`) || !strings.Contains(string(body), `api.example.com`) {
+		t.Fatalf("phone_net_capture failed: %s", string(body))
+	}
+	_, body = postMCP(t, ts, tok, sid, map[string]any{
+		"jsonrpc": "2.0",
+		"id":      18,
+		"method":  "tools/call",
+		"params":  map[string]any{"name": "phone_net_capture", "arguments": map[string]any{"package": "com.android.bankabc"}},
+	})
+	if !strings.Contains(string(body), `"isError":true`) {
+		t.Fatalf("expected guarded phone_net_capture to fail: %s", string(body))
 	}
 }
 

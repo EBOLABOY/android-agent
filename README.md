@@ -1,4 +1,4 @@
-# Android Control Scaffold (`v1.3.0`)
+# Android Control Scaffold (`v1.4.0`)
 
 Headless KernelSU remote-control scaffold for Android (tested on Xiaomi 13 / HyperOS / Android 16).
 
@@ -14,6 +14,7 @@ One KernelSU module (`/data/adb/modules/android_agent`) supervises two isolated 
 | :--- | :--- | :--- | :--- | :--- |
 | `bin/agentd` | **Control Scaffold (MCP Server)** — UI Tree, evdev touch, JPEG screenshots, clipboard, DeepLinks, CDP, Guard | `127.0.0.1:8765` (loopback only) | Go stdlib only | Pauses listener & microkernel automatically when a guarded app (game/bank) is active |
 | `bin/ksu-sshd` | **Out-of-Band Transport** — Public-key-only SSH, SFTP, and loopback-only `direct-tcpip` port forwarding | `:2222` (CIDR allowlisted) | `x/crypto/ssh`, `pkg/sftp` | Completely isolated from `agentd` restarts and Guard pauses — never locks you out |
+| `bin/ecapture` | **On-Demand Kernel eBPF TLS Capture** (`v2.12.0`) — Zero-CA BoringSSL plaintext capture (`--text-source hook -b 2`) | None (on-demand CLI only, 0 idle RAM) | Prebuilt ARM64 binary | Runs only during bounded `phone_net_capture` window (≤30s), immediately killed on Guard or timeout |
 
 ### Runtime Data Layout on Device (`/data/adb/android_agent/`)
 ```text
@@ -39,7 +40,7 @@ All endpoints require `Authorization: Bearer <token>` and enforce Host/Origin DN
 - **Observation & Sync**: `phone_ui_tree` (`<50ms` in-memory UiAutomation), `phone_screenshot` (supports `annotate=true` Set-of-Mark `[id]` boxes and `crop=[x1,y1,x2,y2]`), `phone_wait_for` (on-device ~180ms UI polling), `phone_foreground_app`, `phone_notifications_list` (with local OTP/card PII redaction)
 - **Interaction (4-Rotation Evdev)**: `phone_tap`, `phone_double_tap`, `phone_tap_node`, `phone_scroll_node`, `phone_long_press`, `phone_swipe`, `phone_keyevent`, `phone_input_text`, `phone_tap_and_type`
 - **Clipboard & App Lifecycle**: `phone_clipboard_set`, `phone_clipboard_get` (optional PII redaction), `phone_list_apps`, `phone_launch_app`, `phone_stop_app`, `phone_open_deeplink`, `post_notification`
-- **Browser / WebView CDP**: `cdp_list_sockets`, `cdp_status`, `cdp_list_targets`, `cdp_command`
+- **Browser / WebView CDP & Network Capture**: `cdp_list_sockets`, `cdp_status`, `cdp_list_targets`, `cdp_command`, `phone_net_capture` (on-demand zero-CA eBPF BoringSSL capture by package UID, optional `launch_on_display` offscreen cold-start capture, redacts auth headers/tokens/OTPs by default)
 
 Minimal HTTP health/guard endpoints: `GET /health`, `GET /api/v1/status`, `POST /api/v1/pause`, `POST /api/v1/resume`.
 
@@ -56,7 +57,7 @@ This runs:
 2. Full host unit & race tests (`go test -v -race ./...`, including `agentd` MCP/backend/guard/CDP and `ksu-sshd` auth/CIDR/loopback-forward tests)
 3. Static `linux/arm64` cross-compilation of `ksu-module/bin/agentd` and `ksu-module/bin/ksu-sshd`
 4. ELF static linkage verification
-5. Flashable KernelSU module packaging (`dist/android-scaffold-v1.3.0.zip`)
+5. Flashable KernelSU module packaging (`dist/android-scaffold-v1.4.0.zip`)
 
 ---
 
