@@ -1,0 +1,192 @@
+#!/usr/bin/env python3
+"""
+Zero-dependency local stdio-to-HTTP MCP bridge for Xiaomi 13 android-scaffold.
+- Keeps bearer_token out of AI client config files (reads ~/.config/android-scaffold/token).
+- Forwards JSON-RPC messages over http://127.0.0.1:8765/mcp (via phone-agent-tunnel.service).
+- Caches initialize/tools/list responses so AI clients still discover all 28 tools even if
+  the phone's anti-risk Guard has temporarily paused 127.0.0.1:8765 during CLI startup.
+"""
+
+import json
+import os
+import subprocess
+import sys
+import urllib.error
+import urllib.request
+from pathlib import Path
+
+ENDPOINT = os.environ.get("PHONE_MCP_URL", "http://127.0.0.1:8765/mcp")
+CONF_DIR = Path.home() / ".config" / "android-scaffold"
+TOKEN_FILE = CONF_DIR / "token"
+CACHE_FILE = CONF_DIR / "discovery_cache.json"
+
+FALLBACK_INSTRUCTIONS = (
+    "Headless Android remote-control scaffold (28 low-level primitives, zero on-device AI). "
+    "Check phone_status first; if guard.state != 'active', stop immediately. "
+    "Prefer cdp_* for Edge/WebView, phone_ui_tree + phone_tap_node for native UI, "
+    "phone_screenshot(annotate=true) when visual layout is needed, and phone_wait_for after actions."
+)
+
+
+def load_token() -> str:
+    env_tok = os.environ.get("PHONE_MCP_TOKEN", "").strip()
+    if env_tok:
+        return env_tok
+    if TOKEN_FILE.is_file():
+        tok = TOKEN_FILE.read_text(encoding="utf-8").strip()
+        if tok:
+            return tok
+    for host in ("phone", "phone-ts"):
+        try:
+            raw = subprocess.check_output(
+                ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=3", host, "cat /data/adb/android_agent/config.json"],
+                stderr=subprocess.DEVNULL,
+                text=True,
+                timeout=6,
+            )
+            tok = str(json.loads(raw).get("bearer_token", "")).strip()
+            if tok:
+                CONF_DIR.mkdir(parents=True, exist_ok=True, mode=0o700)
+                TOKEN_FILE.write_text(tok + "\n", encoding="utf-8")
+                os.chmod(TOKEN_FILE, 0o600)
+                return tok
+        except Exception:
+            continue
+    return ""
+
+
+def load_cache() -> dict:
+    try:
+        if CACHE_FILE.is_file():
+            return json.loads(CACHE_FILE.read_text(encoding="utf-8"))
+    except Exception:
+        pass
+    return {}
+
+
+def save_cache(data: dict) -> None:
+    try:
+        CONF_DIR.mkdir(parents=True, exist_ok=True, mode=0o700)
+        CACHE_FILE.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
+        os.chmod(CACHE_FILE, 0o600)
+    except Exception:
+        pass
+
+
+def post_http(payload: dict, token: str, session_id: str | None) -> tuple[dict | None, str | None]:
+    headers = {
+        "Content-Type": "application/json",
+        "Authorization": f"Bearer {token}",
+    }
+    if session_id:
+        headers["Mcp-Session-Id"] = session_id
+    req = urllib.request.Request(
+        ENDPOINT,
+        data=json.dumps(payload).encode("utf-8"),
+        headers=headers,
+        method="POST",
+    )
+    with urllib.request.urlopen(req, timeout=25) as resp:
+        new_sid = resp.headers.get("Mcp-Session-Id") or resp.headers.get("mcp-session-id") or session_id
+        if resp.status == 202:
+            return None, new_sid
+        body = resp.read().decode("utf-8").strip()
+        if not body:
+            return None, new_sid
+        return json.loads(body), new_sid
+
+
+def emit(obj: dict) -> None:
+    sys.stdout.write(json.dumps(obj, ensure_ascii=False) + "\n")
+    sys.stdout.flush()
+
+
+def main() -> None:
+    token = load_token()
+    session_id: str | None = None
+    cache = load_cache()
+
+    for raw_line in sys.stdin:
+        line = raw_line.strip()
+        if not line:
+            continue
+        try:
+            msg = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+
+        method = msg.get("method", "")
+        msg_id = msg.get("id")
+        is_notification = "id" not in msg or msg_id is None
+
+        if not token:
+            token = load_token()
+
+        try:
+            resp, session_id = post_http(msg, token, session_id)
+            if resp is not None:
+                # Refresh discovery cache whenever live phone responds
+                if method == "initialize" and isinstance(resp.get("result"), dict):
+                    cache["initialize"] = resp["result"]
+                    save_cache(cache)
+                elif method == "tools/list" and isinstance(resp.get("result"), dict):
+                    cache["tools_list"] = resp["result"]
+                    save_cache(cache)
+                if not is_notification:
+                    emit(resp)
+            continue
+        except urllib.error.HTTPError as e:
+            if e.code == 404 and session_id:
+                # Session expired after daemon restart; clear and retry once
+                session_id = None
+                try:
+                    resp, session_id = post_http(msg, token, None)
+                    if resp is not None and not is_notification:
+                        emit(resp)
+                    continue
+                except Exception as retry_err:
+                    err_msg = f"phone scaffold HTTP error after retry: {retry_err}"
+            else:
+                err_msg = f"phone scaffold HTTP {e.code}"
+        except Exception as e:
+            err_msg = f"phone scaffold unreachable (may be paused by game/bank guard or tunnel reconnecting): {e}"
+
+        if is_notification:
+            continue
+
+        # Graceful offline/guard fallback for MCP handshake & discovery only
+        if method == "initialize":
+            cached_init = cache.get("initialize") or {
+                "protocolVersion": (msg.get("params") or {}).get("protocolVersion", "2025-03-26"),
+                "capabilities": {"tools": {"listChanged": False}},
+                "serverInfo": {"name": "android-scaffold", "version": "1.2.1"},
+                "instructions": FALLBACK_INSTRUCTIONS,
+            }
+            emit({"jsonrpc": "2.0", "id": msg_id, "result": cached_init})
+            continue
+        if method == "ping":
+            emit({"jsonrpc": "2.0", "id": msg_id, "result": {}})
+            continue
+        if method == "tools/list" and isinstance(cache.get("tools_list"), dict):
+            emit({"jsonrpc": "2.0", "id": msg_id, "result": cache["tools_list"]})
+            continue
+        if method == "tools/call":
+            emit({
+                "jsonrpc": "2.0",
+                "id": msg_id,
+                "result": {
+                    "content": [{"type": "text", "text": err_msg}],
+                    "isError": True,
+                },
+            })
+            continue
+
+        emit({
+            "jsonrpc": "2.0",
+            "id": msg_id,
+            "error": {"code": -32000, "message": err_msg},
+        })
+
+
+if __name__ == "__main__":
+    main()

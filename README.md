@@ -67,4 +67,28 @@ Forward the phone's loopback MCP port over the encrypted SSH tunnel (works over 
 ssh -N -L 127.0.0.1:8765:127.0.0.1:8765 root@<phone-ip> -p 2222
 ```
 
-Remote automation skills (`skills/ms-rewards-daily`, `skills/jd-daily`) or any remote MCP client then talk directly to `http://127.0.0.1:8765/mcp`.
+Remote automation skills (`skills/ms-rewards-daily`, `skills/jd-daily`) or any remote MCP client (Antigravity, Codex CLI, Claude Code, Cursor via `scripts/xiaomi13-mcp-bridge`) then talk directly to `http://127.0.0.1:8765/mcp`.
+
+---
+
+## Declarative LSPosed Tweak & Debug Kit (`lsposed-webview-debug`, `v2.0.0`)
+
+A lightweight (`~17 KB`) pure-Java LSPosed module built with `javac` + Google `D8` + `aapt2` (zero Gradle):
+
+- **SELinux-native sandbox rules**: reads `<dataDir>/files/.ag_tweak.json` (`0600`, app-UID owned) and writes trace output to `<dataDir>/files/.ag_trace.log` (auto-rotated at 512 KB).
+- **Backward-compatible**: if `.ag_tweak.json` is absent, defaults to `webview_debug: true`.
+- **Supported declarative rules**:
+  - `webview_debug`: force-enable WebView DevTools debugging
+  - `hide_views`: hide views by `id/<entry_name>` or View class substring (`View.GONE`)
+  - `suppress_dialogs`: suppress exact `Dialog` subclasses on `show()`
+  - `trace_methods`: trace method arguments, return values, duration, and optional stack frames
+  - `override_return`: replace return values of local getter/flag methods
+- **Host workflow (`scripts/tweakctl.py` / `tweakctl`)**:
+  ```bash
+  tweakctl pull-apk <pkg> --decompile   # Pull APK over SSH and decompile with jadx
+  tweakctl set <pkg> rules.json         # Push rules with matching UID & SELinux context
+  tweakctl restart <pkg>                # Force-stop and relaunch to apply (~2s)
+  tweakctl trace <pkg> --tail 80        # Inspect method trace output
+  tweakctl clear <pkg>                  # Clean rules and trace logs
+  ```
+

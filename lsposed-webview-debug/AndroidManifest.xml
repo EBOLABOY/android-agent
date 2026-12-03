@@ -1,20 +1,20 @@
 <?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
     package="com.agent.webviewdebug"
-    android:versionCode="1"
-    android:versionName="1.0.0">
+    android:versionCode="2"
+    android:versionName="2.0.0">
 
     <uses-sdk android:minSdkVersion="26" android:targetSdkVersion="35" />
 
     <application
-        android:label="Agent WebView Debug"
+        android:label="Agent Tweak &amp; WebView Debug"
         android:hasCode="true">
         <meta-data
             android:name="xposedmodule"
             android:value="true" />
         <meta-data
             android:name="xposeddescription"
-            android:value="Enable WebView DevTools debugging for selected apps (Android Agent CDP)" />
+            android:value="Declarative LSPosed WebView Debug, UI Tweak &amp; Method Trace Kit (v2.0.0)" />
         <meta-data
             android:name="xposedminversion"
             android:value="93" />

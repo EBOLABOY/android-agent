@@ -4,17 +4,28 @@ set -euo pipefail
 DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 OUT_DIR="$DIR/build"
 FRAMEWORK_RES="${FRAMEWORK_RES:-/usr/share/android-framework-res/framework-res.apk}"
-SMALI_JAR="${SMALI_JAR:-/usr/share/java/smali.jar}"
+R8_JAR="${R8_JAR:-/opt/android-d8/r8.jar}"
 KEYSTORE="$DIR/debug.keystore"
 FINAL_APK="$OUT_DIR/agent-webview-debug.apk"
 
 rm -rf "$OUT_DIR"
-mkdir -p "$OUT_DIR/res_flat" "$OUT_DIR/dex"
+mkdir -p "$OUT_DIR/stubs-classes" "$OUT_DIR/app-classes" "$OUT_DIR/res_flat" "$OUT_DIR/dex"
 
-echo "==> [1/5] Assembling Smali -> classes.dex"
-java -jar "$SMALI_JAR" assemble -a 34 -o "$OUT_DIR/dex/classes.dex" "$DIR/smali"
+echo "==> [1/6] Compiling compile-time Android & Xposed API stubs"
+find "$DIR/stubs" -name '*.java' -print0 | xargs -0 javac --release 8 -d "$OUT_DIR/stubs-classes"
 
-echo "==> [2/5] Compiling resources & linking base APK with aapt2"
+echo "==> [2/6] Compiling Java module sources (--release 8)"
+find "$DIR/java" -name '*.java' -print0 | xargs -0 javac --release 8 -cp "$OUT_DIR/stubs-classes" -d "$OUT_DIR/app-classes"
+
+echo "==> [3/6] Converting bytecode -> classes.dex via Google D8"
+mapfile -t CLASS_FILES < <(find "$OUT_DIR/app-classes" -name '*.class' | sort)
+java -cp "$R8_JAR" com.android.tools.r8.D8 \
+  --min-api 26 \
+  --release \
+  --output "$OUT_DIR/dex" \
+  "${CLASS_FILES[@]}"
+
+echo "==> [4/6] Compiling resources & linking base APK with aapt2"
 aapt2 compile --dir "$DIR/res" -o "$OUT_DIR/res_flat/res.zip"
 aapt2 link \
   -I "$FRAMEWORK_RES" \
@@ -23,17 +34,15 @@ aapt2 link \
   -o "$OUT_DIR/unsigned.apk" \
   "$OUT_DIR/res_flat/res.zip"
 
-echo "==> [3/5] Injecting classes.dex into APK"
+echo "==> [5/6] Injecting classes.dex & aligning APK"
 python3 - "$OUT_DIR/unsigned.apk" "$OUT_DIR/dex/classes.dex" <<'PYEOF'
 import sys, zipfile
 with zipfile.ZipFile(sys.argv[1], "a", compression=zipfile.ZIP_DEFLATED) as zf:
     zf.write(sys.argv[2], "classes.dex")
 PYEOF
-
-echo "==> [4/5] Aligning APK with zipalign"
 zipalign -f -p 4 "$OUT_DIR/unsigned.apk" "$OUT_DIR/aligned.apk"
 
-echo "==> [5/5] Signing APK (v1/v2/v3) with apksigner"
+echo "==> [6/6] Signing APK (v1/v2/v3) with apksigner"
 if [ ! -f "$KEYSTORE" ]; then
   keytool -genkeypair -v \
     -keystore "$KEYSTORE" \
