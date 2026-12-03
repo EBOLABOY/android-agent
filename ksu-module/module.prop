@@ -1,6 +1,6 @@
 id=android_agent
-name=Android AI Agent Daemon
-version=v0.5.0
-versionCode=500
+name=Android Control Scaffold
+version=v1.0.0
+versionCode=1000
 author=antigravity
-description=Streaming Hybrid-Layered Android AI Agent (v0.5.0 Adaptive API Auto-Discovery + Risk-Gated UI Fallback + 1-Turn Auto-Observe Loop + 60fps Console + Super Island v2)
+description=Headless Android Remote-Control Scaffold (Loopback MCP Primitives: UI Tree, Touch, Screenshot, Clipboard, DeepLink, CDP & Guard — Zero On-Device AI/WebUI)

@@ -19,7 +19,7 @@ import urllib.error
 import urllib.request
 from pathlib import Path
 
-DEFAULT_HOST = os.environ.get("AGENT_HOST", "http://192.168.100.100:8765")
+DEFAULT_HOST = os.environ.get("AGENT_HOST", "http://127.0.0.1:8765")
 DEFAULT_ADB = os.environ.get("AGENT_ADB_SERIAL", "192.168.100.100:5555")
 DEFAULT_OUT = "/tmp/ms-rewards-shots"
 BING_PKG = "com.microsoft.bing"
@@ -115,6 +115,18 @@ SEARCH_QUERY_POOL = [
 # Mapping from "Explore on Bing" card keywords (Chinese/English) to reliable Bing search queries
 # NOTE: Place specific domain rules (cruise/flights/plans/insurance/loans) BEFORE generic "优惠/deals"!
 EXPLORE_TOPIC_RULES = [
+    (r"词汇|单词|含义|词义|词典|vocabulary|meaning\s+of\s+a\s+word|definition|dictionary|synonym", "serendipity definition"),
+    (r"现在几点|时区|时间区域|what\s+time|time\s*zone|world\s+clock", "what time is it in Tokyo"),
+    (r"汇率|货币|兑换率|currency|exchange\s+rate|convert.*usd", "usd to jpy exchange rate today"),
+    (r"计算器|换算|单位转换|calculator|convert\s+units", "100 fahrenheit to celsius"),
+    (r"床垫|睡得更好|睡眠|失眠|mattress|sleep\s+better|insomnia", "best memory foam mattress reviews"),
+    (r"经济|通胀|利率|economy|inflation|gdp", "us inflation rate latest report"),
+    (r"优惠码|折扣|省钱|coupon|promo\s+code|save\s+more", "best online shopping coupon codes"),
+    (r"附近.*活动|活动.*附近|演出|音乐会|events\s+near\s+me|concert|festival", "upcoming weekend events near me"),
+    (r"天文|太空|宇宙|行星|space|astronomy|planet|nasa", "james webb space telescope latest discoveries"),
+    (r"历史|博物馆|history|historical|museum", "history of the silk road"),
+    (r"外语|学英语|学日语|language|learn\s+spanish|learn\s+french", "common japanese phrases for travelers"),
+    (r"video\s*games?|videogames?|gaming|电子游戏|主机游戏|电竞|游戏", "Minecraft"),
     (r"邮轮|启航|cruise", "best caribbean cruise deals and destinations"),
     (r"航班|机票|短途旅行|假期|flight|travel|trip|vacation", "flights from Los Angeles to Tokyo"),
     (r"保险|insurance", "best auto and home insurance plans"),
@@ -128,6 +140,11 @@ EXPLORE_TOPIC_RULES = [
     (r"酒店|住宿|hotel", "best boutique hotels in kyoto"),
     (r"汽车|新车|二手车|car|vehicle|suv", "best hybrid suv fuel economy comparison"),
     (r"电影|影院|movie|cinema|showtime", "top rated movies playing in theaters"),
+    (r"体育|运动|足球|篮球|比赛|sports?|football|basketball|soccer|nba|nfl", "NBA standings and schedule today"),
+    (r"书籍|阅读|小说|图书|books?|reading|novel|author", "best selling fiction books this year"),
+    (r"宠物|猫|狗|pets?|dog|cat|puppy", "best healthy dog food brands"),
+    (r"电脑|数码|电子产品|laptop|tablet|headphone|camera|electronics|tech", "best noise cancelling headphones review"),
+    (r"家居|家具|园艺|装修|home|garden|furniture|kitchen", "minimalist living room furniture ideas"),
     (r"工作|求职|简历|job|career|resume", "remote software engineer jobs"),
     (r"健身|锻炼|workout|fitness|exercise", "home strength training workout routine"),
     (r"歌词|歌曲|音乐|lyrics|song|music", "Shape of You Ed Sheeran lyrics"),
@@ -138,8 +155,13 @@ EXPLORE_TOPIC_RULES = [
     (r"购物|清单|优惠|shopping|deals|discount", "best shopping deals on wireless headphones"),
 ]
 
+EXPLORE_BOILERPLATE_RE = re.compile(
+    r"在必应上?搜索|在必应上浏览|已激活|\+\d+|以找到|最适合您需求的|explore\s+on\s+bing|search\s+on\s+bing|find\s+out\s+about|learn\s+about|\bexplore\b|\bdiscover\b",
+    re.IGNORECASE,
+)
+
 CAPTCHA_RE = re.compile(
-    r"captcha|verify you are human|are you a robot|human verification|人机验证|请完成安全验证",
+    r"安全验证|滑块验证|拖动滑块|人机验证|请完成安全验证|请完成验证|captcha|verify you are human|are you a robot|human verification",
     re.IGNORECASE,
 )
 
@@ -164,6 +186,18 @@ def resolve_token(adb_serial: str) -> str:
         except Exception:
             pass
 
+    for ssh_host in ("phone", "phone-ts"):
+        try:
+            out = subprocess.check_output(
+                ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=3", ssh_host, "cat /data/adb/android_agent/config.json"],
+                text=True,
+                stderr=subprocess.DEVNULL,
+                timeout=10,
+            )
+            return json.loads(out)["bearer_token"]
+        except Exception:
+            pass
+
     out = subprocess.check_output(
         ["adb", "-s", adb_serial, "shell", "su -c 'cat /data/adb/android_agent/config.json'"],
         text=True,
@@ -173,17 +207,18 @@ def resolve_token(adb_serial: str) -> str:
 
 
 def get_battery_level(adb_serial: str):
-    try:
-        out = subprocess.check_output(
-            ["adb", "-s", adb_serial, "shell", "dumpsys battery | grep level"],
-            text=True,
-            timeout=5,
-        )
-        m = re.search(r"level:\s*(\d+)", out)
-        if m:
-            return int(m.group(1))
-    except Exception:
-        pass
+    for cmd in (
+        ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=3", "phone", "dumpsys battery | grep level"],
+        ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=5", "phone-ts", "dumpsys battery | grep level"],
+        ["adb", "-s", adb_serial, "shell", "dumpsys battery | grep level"],
+    ):
+        try:
+            out = subprocess.check_output(cmd, text=True, stderr=subprocess.DEVNULL, timeout=8)
+            m = re.search(r"level:\s*(\d+)", out)
+            if m:
+                return int(m.group(1))
+        except Exception:
+            pass
     return None
 
 
@@ -208,10 +243,19 @@ class MCPClient:
             headers=headers,
             method="POST",
         )
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
-            if not self.sid:
-                self.sid = resp.headers.get("Mcp-Session-Id") or resp.headers.get("mcp-session-id")
-            return json.loads(resp.read().decode("utf-8"))
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                if not self.sid:
+                    self.sid = resp.headers.get("Mcp-Session-Id") or resp.headers.get("mcp-session-id")
+                return json.loads(resp.read().decode("utf-8"))
+        except urllib.error.URLError as e:
+            if isinstance(getattr(e, "reason", None), ConnectionRefusedError) or "Connection refused" in str(e):
+                raise RuntimeError(
+                    f"Connection refused at {self.base_url}/mcp. "
+                    "Since android-agent binds 127.0.0.1:8765 on-device, run `adb forward tcp:8765 tcp:8765` "
+                    "(or `adb -s <serial> forward tcp:8765 tcp:8765`) first."
+                ) from e
+            raise
 
     def _initialize(self):
         self.rpc_id += 1
@@ -280,7 +324,7 @@ def require_guard_active(mc: MCPClient) -> dict:
 
 def ensure_edge_target(mc: MCPClient) -> str:
     mc.call("phone_launch_app", {"package": "com.microsoft.emmx"})
-    for _ in range(8):
+    for _ in range(14):
         cdp_st = mc.call_json("cdp_status")
         if cdp_st.get("available"):
             break
@@ -326,20 +370,23 @@ def parse_earn_snapshot(mc: MCPClient, tid: str, open_modal: bool = True) -> dic
           const lines = rawText.split("\\n").map(s => s.trim()).filter(Boolean);
           const availIdx = lines.findIndex(l => /^\\d{{1,3}}(,\\d{{3}})*$/.test(l));
           const availPts = availIdx >= 0 ? lines[availIdx] : null;
-          const todayIdx = lines.findIndex(l => l === "今日积分");
+          const todayIdx = lines.findIndex(l => /^(今日积分|今天要点|Today['’]s points)$/i.test(l));
           const todayPts = (todayIdx >= 0 && todayIdx + 1 < lines.length) ? lines[todayIdx + 1] : null;
 
-          // Extract "在必应上浏览" activated cards
+          // Extract "Explore on Bing / 在必应上浏览" activated cards
           const exploreCards = [];
           const dailyCards = [];
           const allLinks = Array.from(document.querySelectorAll("a"));
+          const reAct = /已激活|Activated/i;
+          const reDone = /已完成|Completed/i;
+          const reTomorrow = /明天解锁|Unlocks tomorrow/i;
           for (const a of allLinks) {{
             const t = (a.innerText || "").replace(/\\s+/g, " ").trim();
             if (!t || t.length > 220) continue;
             const href = a.getAttribute("href") || "";
-            if (t.includes("已激活") && !t.includes("已完成") && !t.includes("明天解锁")) {{
+            if (reAct.test(t) && !reDone.test(t) && !reTomorrow.test(t)) {{
               exploreCards.push({{text: t, href}});
-            }} else if (/\\+\\d+/.test(t) && !t.includes("已完成") && !t.includes("明天解锁") && !t.includes("已激活")) {{
+            }} else if (/\\+\\d+/.test(t) && !reDone.test(t) && !reTomorrow.test(t) && !reAct.test(t)) {{
               if (href.includes("bing.com") || href.includes("rewards.bing.com") || href.startsWith("/")) {{
                 dailyCards.push({{text: t, href}});
               }}
@@ -349,7 +396,7 @@ def parse_earn_snapshot(mc: MCPClient, tid: str, open_modal: bool = True) -> dic
           let breakdownText = "";
           if ({str(open_modal).lower()}) {{
             const btns = Array.from(document.querySelectorAll("button, a, [role=button]"));
-            const detailBtn = btns.find(b => b.innerText && b.innerText.includes("积分明细"));
+            const detailBtn = btns.find(b => b.innerText && /积分明细|积分分布|Points breakdown/i.test(b.innerText));
             if (detailBtn) {{
               detailBtn.click();
               await new Promise(r => setTimeout(r, 1200));
@@ -360,8 +407,8 @@ def parse_earn_snapshot(mc: MCPClient, tid: str, open_modal: bool = True) -> dic
             }}
           }}
 
-          const idxExplore = lines.findIndex(l => l === "在必应上浏览");
-          const idxDaily = lines.findIndex(l => l === "日常任务");
+          const idxExplore = lines.findIndex(l => /^(在必应上浏览|在必应上探索|Explore on Bing)$/i.test(l));
+          const idxDaily = lines.findIndex(l => /^(日常任务|Daily activities|More activities)$/i.test(l));
           return {{
             url: location.href,
             title: document.title,
@@ -379,7 +426,7 @@ def parse_earn_snapshot(mc: MCPClient, tid: str, open_modal: bool = True) -> dic
         """,
         await_promise=True,
     )
-    m = re.search(r"必应搜索\s+(\d+)/(\d+)", data.get("breakdownText") or "")
+    m = re.search(r"(?:必应搜索|Bing\s+search)\s+(\d+)/(\d+)", data.get("breakdownText") or "", re.IGNORECASE)
     data["bingSearchCurrent"] = int(m.group(1)) if m else None
     data["bingSearchCap"] = int(m.group(2)) if m else None
     return data
@@ -390,8 +437,30 @@ def map_explore_query(card_text: str) -> str:
         if re.search(pattern, card_text, re.IGNORECASE):
             return query
     # Fallback: strip boilerplate phrases and use remaining descriptive words
-    cleaned = re.sub(r"在必应上?搜索|已激活|\+\d+|以找到|最适合您需求的", " ", card_text).strip()
-    return cleaned[:48] if cleaned else "popular travel destinations"
+    cleaned = EXPLORE_BOILERPLATE_RE.sub(" ", card_text or "")
+    cleaned = re.sub(r"\s+", " ", cleaned).strip()
+    return cleaned[:48] if len(cleaned) >= 3 else "popular travel destinations"
+
+
+def alt_explore_query(card_text: str) -> str:
+    if re.search(r"歌词|lyrics|song", card_text or "", re.IGNORECASE):
+        return "周杰伦 稻香 歌词"
+    if re.search(r"video\s*games?|videogames?|gaming|电子游戏|主机游戏|电竞|游戏", card_text or "", re.IGNORECASE):
+        return "Elden Ring gameplay and reviews"
+    cleaned = EXPLORE_BOILERPLATE_RE.sub(" ", card_text or "")
+    cleaned = re.sub(r"\s+", " ", cleaned).strip()
+    if len(cleaned) >= 3:
+        return cleaned[:36] + " guide"
+    return map_explore_query(card_text)
+
+
+def resolve_explore_url(href: str) -> str:
+    h = (href or "").strip()
+    if h.startswith("http://") or h.startswith("https://"):
+        return h
+    if h.startswith("/"):
+        return "https://rewards.bing.com" + h
+    return "https://www.bing.com/?form=ML2PCR&OCID=ML2PCR&PUBL=RewardsDO&CREA=ML2PCR&PC=ML2PCR"
 
 
 def jitter_swipe(mc: MCPClient, x1: int, y1: int, x2: int, y2: int, duration_ms: int = 220):
@@ -548,7 +617,7 @@ def complete_dashboard_daily_set(mc: MCPClient, tid: str) -> tuple:
           for (const a of Array.from(document.querySelectorAll("a"))) {
             const href = a.getAttribute("href") || "";
             const txt = (a.innerText || "").replace(/\\s+/g, " ").trim();
-            if (!txt || txt.includes("已完成") || !/\\+\\d+/.test(txt)) continue;
+            if (!txt || /已完成|Completed/i.test(txt) || !/\\+\\d+/.test(txt)) continue;
             if (href.includes("DailySet") || href.includes("RewardsDailyPoll") || href.includes("REWARDSQUIZ")) {
               res.push({text: txt.slice(0, 120), href});
             }
@@ -577,8 +646,14 @@ def complete_dashboard_daily_set(mc: MCPClient, tid: str) -> tuple:
             tid,
             f"""
             (() => {{
-              const el = Array.from(document.querySelectorAll("a")).find(a => a.innerText && a.innerText.includes({json.dumps(hint)}));
-              if (el) {{ el.scrollIntoView({{block: "center"}}); el.click(); return true; }}
+              const wantHref = {json.dumps(href)};
+              const links = Array.from(document.querySelectorAll("a[href]"));
+              let el = wantHref ? links.find(a => (a.getAttribute("href") || "") === wantHref || a.href === wantHref) : null;
+              if (!el) {{
+                const h = {json.dumps(hint)};
+                el = links.find(a => (a.innerText || "").replace(/\\s+/g, " ").includes(h));
+              }}
+              if (el) {{ el.removeAttribute("target"); el.scrollIntoView({{block: "center"}}); el.click(); return true; }}
               return false;
             }})()
             """,
@@ -660,6 +735,168 @@ def complete_dashboard_daily_set(mc: MCPClient, tid: str) -> tuple:
     return done, manual
 
 
+def complete_earn_quests(mc: MCPClient, tid: str) -> dict:
+    """Activate and click unlocked Bing quest/punch-card steps on mobile Edge."""
+    mc.cdp(tid, "Page.navigate", {"url": "https://rewards.bing.com/earn"})
+    time.sleep(2.8)
+    quest_urls = mc.eval_js(
+        tid,
+        """
+        (() => {
+          const root = document.querySelector("#quests") || document;
+          const seen = new Set();
+          const out = [];
+          for (const a of Array.from(root.querySelectorAll("a[href]"))) {
+            const raw = a.getAttribute("href") || "";
+            if (!raw.includes("/earn/quest/")) continue;
+            const full = raw.startsWith("/") ? ("https://rewards.bing.com" + raw) : raw;
+            if (seen.has(full)) continue;
+            seen.add(full);
+            out.push(full);
+          }
+          return out.slice(0, 8);
+        })()
+        """,
+    ) or []
+    steps_done = 0
+    for q_url in quest_urls:
+        clicked = set()
+        for _ in range(6):
+            mc.cdp(tid, "Page.navigate", {"url": q_url})
+            time.sleep(2.6)
+            candidates = mc.eval_js(
+                tid,
+                """
+                (() => {
+                  const scope = document.querySelector("main") || document.body;
+                  if (!scope) return [];
+                  const forbid = /discord|nitro|spotify|game\\s*pass|sea\\s*of\\s*thieves|盗贼之海|购买|下单|支付|install|download|下载应用|安装/i;
+                  const actRe = /activate|start|begin|激活|开始|立即开始|开启/i;
+                  const out = [];
+                  for (const el of Array.from(scope.querySelectorAll("a[href], button"))) {
+                    const r = el.getBoundingClientRect();
+                    if (r.width <= 0 || r.height <= 0) continue;
+                    if (el.getAttribute("aria-disabled") === "true" || el.disabled) continue;
+                    const href = el.getAttribute("href") || "";
+                    const label = ((el.innerText || "") + " " + (el.getAttribute("aria-label") || "")).replace(/\\s+/g, " ").trim();
+                    if (!label || /已完成|completed/i.test(label) || forbid.test(label) || forbid.test(href)) continue;
+                    if (href.includes("rwgbopen=1") || href.includes("/apps/rewards")) continue;
+                    const isRewardsHost = href.includes("rewards.bing.com") || href.startsWith("/");
+                    if (!href || isRewardsHost) {
+                      if (actRe.test(label)) {
+                        out.push({key: "quest_start", href, label: label.slice(0, 80), isAct: true});
+                      }
+                      continue;
+                    }
+                    if (href.includes("bing.com")) {
+                      out.push({key: href, href, label: label.slice(0, 80), isAct: false});
+                    }
+                  }
+                  return out;
+                })()
+                """,
+            ) or []
+            chosen = next((c for c in candidates if c["key"] not in clicked), None)
+            if not chosen:
+                break
+            clicked.add(chosen["key"])
+            if chosen.get("isAct"):
+                ok = mc.eval_js(
+                    tid,
+                    f"""
+                    (() => {{
+                      const scope = document.querySelector("main") || document.body;
+                      const want = {json.dumps(chosen["label"])};
+                      for (const el of Array.from(scope.querySelectorAll("a[href], button"))) {{
+                        const lbl = ((el.innerText || "") + " " + (el.getAttribute("aria-label") || "")).replace(/\\s+/g, " ").trim().slice(0, 80);
+                        if (lbl === want && el.getAttribute("aria-disabled") !== "true" && !el.disabled) {{
+                          el.removeAttribute("target");
+                          el.scrollIntoView({{block: "center"}});
+                          el.click();
+                          return true;
+                        }}
+                      }}
+                      return false;
+                    }})()
+                    """,
+                )
+                if ok:
+                    steps_done += 1
+                    time.sleep(3.2)
+            elif chosen.get("href"):
+                mc.cdp(tid, "Page.navigate", {"url": chosen["href"]})
+                steps_done += 1
+                time.sleep(4.2)
+    return {"found": len(quest_urls), "steps_done": steps_done}
+
+
+def claim_dashboard_bonus(mc: MCPClient, tid: str) -> str:
+    """Open and claim any ready-to-claim bonus points panel on Dashboard or Earn."""
+    for page_url in ("https://rewards.bing.com/dashboard", "https://rewards.bing.com/earn"):
+        mc.cdp(tid, "Page.navigate", {"url": page_url})
+        time.sleep(2.6)
+        opened = mc.eval_js(
+            tid,
+            """
+            (() => {
+              const re = /ready\\s*to\\s*claim|可领取|准备领取|领取奖励|claim\\s*bonus/i;
+              for (const el of Array.from(document.querySelectorAll("button, a, [role=button]"))) {
+                const r = el.getBoundingClientRect();
+                if (r.width <= 0 || r.height <= 0) continue;
+                if (el.getAttribute("aria-disabled") === "true" || el.disabled) continue;
+                const txt = ((el.innerText || "") + " " + (el.getAttribute("aria-label") || "")).replace(/\\s+/g, " ").trim();
+                if (re.test(txt)) {
+                  el.scrollIntoView({block: "center"});
+                  el.click();
+                  return true;
+                }
+              }
+              return false;
+            })()
+            """,
+        )
+        if not opened:
+            continue
+        time.sleep(1.8)
+        claimed = mc.eval_js(
+            tid,
+            """
+            (() => {
+              const containers = Array.from(document.querySelectorAll("[role=dialog], [aria-modal=true], aside, section"));
+              const root = containers.length ? containers : [document.body];
+              const exactRe = /^(claim|claim\\s*bonus|claim\\s*points|领取|立即领取|领取积分)$/i;
+              const looseRe = /claim|领取/i;
+              const skipRe = /ready\\s*to\\s*claim|可领取|close|关闭|dismiss|account|账户/i;
+              let fallback = null;
+              for (const box of root) {
+                for (const el of Array.from(box.querySelectorAll("button, [role=button]"))) {
+                  const r = el.getBoundingClientRect();
+                  if (r.width <= 0 || r.height <= 0) continue;
+                  if (el.getAttribute("aria-disabled") === "true" || el.disabled) continue;
+                  const txt = ((el.innerText || "") + " " + (el.getAttribute("aria-label") || "")).replace(/\\s+/g, " ").trim();
+                  if (!txt || skipRe.test(txt)) continue;
+                  if (exactRe.test(txt)) {
+                    el.click();
+                    return true;
+                  }
+                  if (!fallback && looseRe.test(txt)) fallback = el;
+                }
+              }
+              if (fallback) {
+                fallback.click();
+                return true;
+              }
+              return false;
+            })()
+            """,
+        )
+        if claimed:
+            time.sleep(1.5)
+            return "claimed"
+        return "panel_opened"
+    return "none_available"
+
+
 def cmd_edge_all(mc: MCPClient, args):
     st = require_guard_active(mc)
     battery = get_battery_level(args.adb)
@@ -671,8 +908,10 @@ def cmd_edge_all(mc: MCPClient, args):
         "daily_clicked": [],
         "interactive_tasks": [],
         "explore_done": [],
+        "quests": {},
+        "bonus_status": "",
         "searches_executed": [],
-        "search_status": "skipped",
+        "search_status": "skipped_handled_by_nas",
     }
 
     before = parse_earn_snapshot(mc, tid, open_modal=True)
@@ -714,6 +953,7 @@ def cmd_edge_all(mc: MCPClient, args):
               const hint = {json.dumps(title_hint)};
               const el = Array.from(document.querySelectorAll("a")).find(a => a.innerText && a.innerText.includes(hint));
               if (!el) return false;
+              el.removeAttribute("target");
               el.scrollIntoView({{block: "center"}});
               el.click();
               return true;
@@ -724,31 +964,35 @@ def cmd_edge_all(mc: MCPClient, args):
             time.sleep(5.5)
             report["daily_clicked"].append(txt[:60])
 
-    # 2. Complete activated "Explore on Bing" cards (with secondary retry if still uncompleted)
+    # 2. Complete activated "Explore on Bing" cards (navigate each card.href + entity queries, with retry)
     if before["exploreCards"]:
-        mc.cdp(
-            tid,
-            "Page.navigate",
-            {"url": "https://www.bing.com/?form=ML2PCR&OCID=ML2PCR&PUBL=RewardsDO&CREA=ML2PCR&PC=ML2PCR"},
-        )
-        time.sleep(3.0)
         for card in before["exploreCards"]:
+            mc.cdp(tid, "Page.navigate", {"url": resolve_explore_url(card.get("href"))})
+            time.sleep(2.5)
             q = map_explore_query(card["text"])
             res = do_bing_search(mc, tid, q, wait_sec=args.search_interval)
-            report["explore_done"].append({"card": card["text"][:60], "query": q, "title": res["title"][:40]})
+            report["explore_done"].append({"card": card["text"][:60], "href": card.get("href", ""), "query": q, "title": res["title"][:40]})
 
         retry_chk = parse_earn_snapshot(mc, tid, open_modal=False)
         for card in retry_chk.get("exploreCards") or []:
             txt_c = card["text"]
-            alt_q = "周杰伦 稻香 歌词" if re.search(r"歌词|lyrics|song", txt_c, re.I) else (txt_c.split(" ")[0] + " official")
+            mc.cdp(tid, "Page.navigate", {"url": resolve_explore_url(card.get("href"))})
+            time.sleep(2.5)
+            alt_q = alt_explore_query(txt_c)
             res = do_bing_search(mc, tid, alt_q, wait_sec=args.search_interval)
-            report["explore_done"].append({"card": txt_c[:60], "query": alt_q, "retry": True, "title": res["title"][:40]})
+            report["explore_done"].append({"card": txt_c[:60], "href": card.get("href", ""), "query": alt_q, "retry": True, "title": res["title"][:40]})
 
-    # 3. Check Bing Search cap and finish remaining searches in safe batches (with cooldown detection)
+    # 2b. Complete Quests (punch cards) & claim Bonus panel on mobile Edge
+    report["quests"] = complete_earn_quests(mc, tid)
+    report["bonus_status"] = claim_dashboard_bonus(mc, tid)
+
+    # 3. Check Bing Search cap (skipped by default because NAS handles paced US-workday searches)
     mid = parse_earn_snapshot(mc, tid, open_modal=True)
     cur = mid.get("bingSearchCurrent")
     cap = mid.get("bingSearchCap") or 100
-    if cur is not None and cur < cap:
+    if not getattr(args, "with_search", False):
+        report["search_status"] = "skipped_handled_by_nas"
+    elif cur is not None and cur < cap:
         pool = build_fresh_search_queries(mc, tid, count=28)
         pool_idx = 0
         report["search_status"] = "in_progress"
@@ -820,18 +1064,53 @@ def find_bing_webview_targets(mc: MCPClient) -> dict:
     return out
 
 
+def tap_ui_node_by_labels(mc: MCPClient, labels: list) -> bool:
+    """Use 4ms phone_ui_tree + phone_tap_node to tap a matching UI element before hardcoded coords."""
+    try:
+        tree = mc.call_json("phone_ui_tree", {})
+        nodes = tree.get("nodes") or []
+    except Exception:
+        return False
+    # Exact case-insensitive match first, then substring match.
+    for want in labels:
+        wl = want.strip().lower()
+        if not wl:
+            continue
+        for nd in nodes:
+            if (nd.get("label") or "").strip().lower() == wl:
+                mc.call("phone_tap_node", {"id": nd["id"]})
+                return True
+    for want in labels:
+        wl = want.strip().lower()
+        if not wl:
+            continue
+        for nd in nodes:
+            if wl in (nd.get("label") or "").lower():
+                mc.call("phone_tap_node", {"id": nd["id"]})
+                return True
+    return False
+
+
+def tap_bing_rewards_entry(mc: MCPClient):
+    """Open the Rewards entry on Bing Home via UI tree first, falling back to hardcoded coords."""
+    if tap_ui_node_by_labels(mc, ["Rewards", "Microsoft Rewards", "积分"]):
+        return
+    if not tap_ui_node_by_labels(mc, ["首页", "Home"]):
+        mc.call("phone_tap", {"x": 86, "y": 1515, "coord_space": "image"})
+        time.sleep(0.6)
+        mc.call("phone_tap", {"x": 86, "y": 1515, "coord_space": "image"})
+    time.sleep(0.8)
+    if not tap_ui_node_by_labels(mc, ["Rewards", "Microsoft Rewards", "积分"]):
+        mc.call("phone_tap", {"x": 150, "y": 1270, "coord_space": "image"})
+
+
 def ensure_bing_rewards_webview(mc: MCPClient) -> str:
     """Open Bing App Rewards panel and return its WebView target_id if LSPosed WebView Debug is active, else None."""
     ensure_bing_app(mc)
     tgts = find_bing_webview_targets(mc)
     if tgts["rewards"]:
         return tgts["rewards"]
-    # Tap Home twice -> bottom-left Rewards card
-    mc.call("phone_tap", {"x": 86, "y": 1515, "coord_space": "image"})
-    time.sleep(0.6)
-    mc.call("phone_tap", {"x": 86, "y": 1515, "coord_space": "image"})
-    time.sleep(0.8)
-    mc.call("phone_tap", {"x": 150, "y": 1270, "coord_space": "image"})
+    tap_bing_rewards_entry(mc)
     for _ in range(8):
         time.sleep(0.6)
         tgts = find_bing_webview_targets(mc)
@@ -851,10 +1130,10 @@ def read_bing_rewards_dom(mc: MCPClient, r_tid: str, refresh: bool = True) -> di
         """
         (() => {
           const txt = (document.body?.innerText || "");
-          const ptsM = txt.match(/([\\d,]+)\\s*\\n\\s*积分/);
-          const todayM = txt.match(/今日积分\\s*\\n\\s*(\\d+\\/\\d+)/);
-          const readM = txt.match(/阅读以赚取[\\s\\S]{0,60}?(\\d+(?:\\s*\\/\\s*30)?)/);
-          const checkinM = txt.match(/签入\\s*\\n\\s*(\\d+)/);
+          const ptsM = txt.match(/([\\d,]+)\\s*\\n\\s*(?:积分|points?)/i);
+          const todayM = txt.match(/(?:今日积分|Today['’]s points)\\s*\\n\\s*(\\d+\\/\\d+)/i);
+          const readM = txt.match(/(?:阅读以赚取|Read to earn)[\\s\\S]{0,60}?(\\d+(?:\\s*\\/\\s*30)?)/i);
+          const checkinM = txt.match(/(?:签入|Check in)\\s*\\n\\s*(\\d+)/i);
           const days = Array.from(document.querySelectorAll(".check-in-card")).slice(0, 7).map(c => ({
             text: (c.innerText || "").replace(/\\s+/g, " ").trim(),
             inactive: !!c.querySelector(".inActive"),
@@ -881,11 +1160,7 @@ def open_bing_rewards_and_capture(mc: MCPClient, out_dir: Path, prefix: str) -> 
 
     # Fallback: screenshot mode when Bing WebView Debug is not enabled
     ensure_bing_app(mc)
-    mc.call("phone_tap", {"x": 86, "y": 1515, "coord_space": "image"})
-    time.sleep(0.8)
-    mc.call("phone_tap", {"x": 86, "y": 1515, "coord_space": "image"})
-    time.sleep(1.2)
-    mc.call("phone_tap", {"x": 150, "y": 1270, "coord_space": "image"})
+    tap_bing_rewards_entry(mc)
     time.sleep(2.5)
     mc.call("phone_swipe", {"x1": 260, "y1": 460, "x2": 260, "y2": 1150, "duration_ms": 260, "coord_space": "image"})
     time.sleep(2.8)
@@ -939,18 +1214,28 @@ def cmd_bing_checkin(mc: MCPClient, args):
             f"""
             (() => {{
               const dayArg = {int(getattr(args, "day", 0) or 0)};
-              const title = Array.from(document.querySelectorAll(".title, div, span")).find(e => (e.innerText || "").trim() === "签入");
-              let cards = Array.from(document.querySelectorAll(".check-in-card")).filter(c => c.getBoundingClientRect().width > 0);
-              if (!cards.length && title) {{
+              const title = Array.from(document.querySelectorAll(".title, div, span")).find(e => /^(签入|Check in)$/i.test((e.innerText || "").trim()));
+              let activeEl = document.querySelector(".check-in-card .streak-card-wrapper.active");
+              if (!activeEl && title) {{
                 title.scrollIntoView({{block: "center"}});
                 title.click();
+                activeEl = document.querySelector(".check-in-card .streak-card-wrapper.active");
               }}
-              cards = Array.from(document.querySelectorAll(".check-in-card"));
+              if (!dayArg && activeEl) {{
+                activeEl.scrollIntoView({{block: "center"}});
+                const inner = activeEl.querySelector(".circle-container, .streak-card") || activeEl;
+                const card = activeEl.closest(".check-in-card");
+                inner.click();
+                activeEl.click();
+                if (card) card.click();
+                return (card ? card.innerText : activeEl.innerText || "").replace(/\\s+/g, " ").trim();
+              }}
+              const cards = Array.from(document.querySelectorAll(".check-in-card")).slice(0, 7);
               let target = null;
               if (dayArg >= 1 && dayArg <= 7 && cards[dayArg - 1]) {{
                 target = cards[dayArg - 1];
               }} else {{
-                // Last non-inactive check-in card is today's active Day slot
+                if (cards.some(c => c.querySelector(".streak-card-wrapper.checked"))) return "already_checked";
                 const active = cards.filter(c => !c.querySelector(".inActive"));
                 if (active.length) target = active[active.length - 1];
               }}
@@ -969,11 +1254,7 @@ def cmd_bing_checkin(mc: MCPClient, args):
 
     # Fallback: screenshot mode
     ensure_bing_app(mc)
-    mc.call("phone_tap", {"x": 86, "y": 1515, "coord_space": "image"})
-    time.sleep(0.8)
-    mc.call("phone_tap", {"x": 86, "y": 1515, "coord_space": "image"})
-    time.sleep(1.0)
-    mc.call("phone_tap", {"x": 150, "y": 1270, "coord_space": "image"})
+    tap_bing_rewards_entry(mc)
     time.sleep(2.5)
     mc.call("phone_swipe", {"x1": 260, "y1": 460, "x2": 260, "y2": 1150, "duration_ms": 260, "coord_space": "image"})
     time.sleep(2.6)
@@ -1354,8 +1635,9 @@ def main():
 
     sub.add_parser("status", help="Check daemon, guard, battery, and Rewards summary")
 
-    p_edge = sub.add_parser("edge-all", help="Run all Edge CDP Rewards tasks (daily + explore + search)")
+    p_edge = sub.add_parser("edge-all", help="Run mobile Edge CDP Rewards tasks (daily + explore + quests + bonus; skips Bing search by default)")
     p_edge.add_argument("--search-interval", type=float, default=6.0)
+    p_edge.add_argument("--with-search", action="store_true", help="Also run Bing search loop on mobile (off by default; NAS handles paced searches)")
 
     sub.add_parser("bing-check", help="Check Bing App Rewards panel (0-screenshot CDP when live, else screenshots)")
     p_ci = sub.add_parser("bing-checkin", help="Tap Bing App daily check-in (0-screenshot CDP when live)")

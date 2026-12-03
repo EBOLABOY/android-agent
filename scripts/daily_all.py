@@ -69,6 +69,7 @@ def main():
     p.add_argument("--adb", default=DEFAULT_ADB)
     p.add_argument("--skip-ms", action="store_true")
     p.add_argument("--skip-jd", action="store_true")
+    p.add_argument("--with-search", action="store_true", help="Also run Bing search on mobile (default skips search, handled by NAS)")
     p.add_argument("--search-interval", type=float, default=6.0)
     p.add_argument("--jd-browse-sec", type=float, default=8.5)
     args = p.parse_args()
@@ -87,7 +88,10 @@ def main():
         return False
 
     if not args.skip_ms:
-        r_edge = run_step("MS Edge CDP", [sys.executable, str(REWARDS_RUNNER), *common, "edge-all", "--search-interval", str(args.search_interval)])
+        edge_cmd = [sys.executable, str(REWARDS_RUNNER), *common, "edge-all", "--search-interval", str(args.search_interval)]
+        if args.with_search:
+            edge_cmd.append("--with-search")
+        r_edge = run_step("MS Edge CDP", edge_cmd)
         results.append(r_edge)
         if r_edge["rc"] != 0:
             print(f"[WARN] MS Edge step exited {r_edge['rc']}", flush=True)
