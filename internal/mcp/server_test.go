@@ -38,6 +38,7 @@ type fakeBackend struct {
 	lastStoppedPkg   string
 	lastLaunchedPkg  string
 	lastDisplayID    int
+	lastTouchMethod  string
 	vdisp            backend.VirtualDisplayInfo
 	doubleTaps       int
 	clip             string
@@ -191,6 +192,9 @@ func (f *fakeBackend) TapOnDisplay(_ context.Context, displayID, x, y int) error
 	f.mu.Lock()
 	f.lastDisplayID = displayID
 	f.lastTap = [2]int{x, y}
+	if displayID > 0 {
+		f.lastTouchMethod = "vdisplay-helper"
+	}
 	f.mu.Unlock()
 	return nil
 }
@@ -199,6 +203,9 @@ func (f *fakeBackend) DoubleTapOnDisplay(_ context.Context, displayID, x, y int)
 	f.lastDisplayID = displayID
 	f.lastTap = [2]int{x, y}
 	f.doubleTaps++
+	if displayID > 0 {
+		f.lastTouchMethod = "vdisplay-helper"
+	}
 	f.mu.Unlock()
 	return nil
 }
@@ -206,6 +213,9 @@ func (f *fakeBackend) LongPressOnDisplay(_ context.Context, displayID, x, y, _ i
 	f.mu.Lock()
 	f.lastDisplayID = displayID
 	f.lastTap = [2]int{x, y}
+	if displayID > 0 {
+		f.lastTouchMethod = "vdisplay-helper"
+	}
 	f.mu.Unlock()
 	return nil
 }
@@ -213,6 +223,9 @@ func (f *fakeBackend) SwipeOnDisplay(_ context.Context, displayID, x1, y1, x2, y
 	f.mu.Lock()
 	f.lastDisplayID = displayID
 	f.lastSwipe = [4]int{x1, y1, x2, y2}
+	if displayID > 0 {
+		f.lastTouchMethod = "vdisplay-helper"
+	}
 	f.mu.Unlock()
 	return nil
 }
@@ -220,6 +233,9 @@ func (f *fakeBackend) KeyEventOnDisplay(_ context.Context, displayID int, kc str
 	f.mu.Lock()
 	f.lastDisplayID = displayID
 	f.lastKey = kc
+	if displayID > 0 {
+		f.lastTouchMethod = "vdisplay-helper"
+	}
 	f.mu.Unlock()
 	return nil
 }
@@ -453,7 +469,9 @@ func (f *fakeBackend) StopMicroKernel(_ string) {
 }
 func (f *fakeBackend) MicroKernelRunning() bool { return false }
 func (f *fakeBackend) TouchStatus() backend.TouchStatusInfo {
-	return backend.TouchStatusInfo{}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return backend.TouchStatusInfo{LastMethod: f.lastTouchMethod}
 }
 
 type fakeDetector struct {
@@ -1061,6 +1079,10 @@ func TestNorm1000CoordinatesAllDisplaysAndTapMarker(t *testing.T) {
 	be.mu.Unlock()
 	if gotDisplay != 5 || gotTap != [2]int{360, 800} {
 		t.Fatalf("vdisplay norm1000 tap = display %d tap %v, want 5 [360 800]", gotDisplay, gotTap)
+	}
+	vdMeta := textMeta(t, env)
+	if vdMeta["injected"] != true || vdMeta["input_method"] != "vdisplay-helper" {
+		t.Fatalf("expected injected:true input_method:vdisplay-helper for vdisplay tap, got %+v", vdMeta)
 	}
 	env, body = callToolInTest(t, ts, tok, 7, "phone_tap", map[string]any{"display_id": 5, "x": 1000, "y": 1000, "coord_space": "norm1000", "return_state": "none"})
 	if env.Result.IsError {
