@@ -30,7 +30,7 @@ const (
 	ServerVersion               = "1.5.0"
 	DefaultProtoVersion         = "2025-03-26"
 	mcpSessionTTL               = 2 * time.Hour
-	returnStateParamDescription = "Post-action state attached to this same response. Default auto: short adaptive polling returns early once a changed UI tree is stable (fast updates), waits through slow page transitions until a usable tree appears, confirms no-change after ~350ms, and degrades only after the max window. none is fastest (inject only, settle_ms default 0); diff/tree/screenshot use a fixed settle_ms wait (350ms default)."
+	returnStateParamDescription = "Post-action state attached to this same response. Default none: inject-only fast path (settle_ms default 0) for callers doing their own CDP/screenshot verification. auto is opt-in adaptive polling: returns on a stable changed tree, waits through slow transitions, confirms no-change after ~350ms, max settle_ms=800ms. diff/tree/screenshot use a fixed settle_ms wait (350ms default)."
 	settleMsParamDescription    = "Wait after the action before reading state, in ms (0..5000). Defaults: auto=max adaptive window 800ms; diff/tree/screenshot=350ms; none=0ms."
 
 	mcpServerInstructions = `Headless Android remote-control scaffold (low-level primitives, zero on-device AI).
@@ -38,7 +38,7 @@ Follow this tiered strategy for maximum speed and lowest risk:
 1. Check phone_status first (includes zero-fork sysfs battery/screen/orientation state, virtual_display state, and guard status). If guard.state != "active", stop immediately and do not force-stop or bypass guarded apps.
 2. Coordinates default to coord_space="norm1000" (x,y in 0..1000 mapped to the target display's current width/height); image and physical remain available. Pass display_id to target the active virtual display. phone_ui_tree, phone_wait_for, phone_screenshot(annotate=true), phone_tap_node and phone_tap_and_type(node_id) work on both Display 0 and virtual displays when supported.
 3. Zero-disturbance background execution: call phone_vdisplay_create() to spin up a hidden offscreen VirtualDisplay (returns display_id), then pass display_id to phone_launch_app / phone_open_deeplink / phone_screenshot / phone_tap / phone_swipe / phone_input_text / phone_keyevent so the user's main screen (display 0) stays untouched (even when locked/off). Call phone_vdisplay_destroy() when finished.
-4. Post-action state: phone_tap, phone_swipe, phone_tap_and_type, phone_keyevent and phone_key default to return_state="auto": adaptive polling returns early as soon as a changed UI tree is stable (calculator-style updates), waits through slow page transitions instead of degrading at 350ms, confirms no-change after ~350ms, and uses max window settle_ms=800ms. Use return_state="none" with settle_ms=0 for the absolute fastest inject-only path when the caller does its own verification (e.g. CDP/screenshot scripts); explicit diff/tree wait a fixed settle_ms (default 350) and screenshot captures the frame. Avoid a separate observation right after auto/diff succeeds. phone_screenshot marks the last tap with a light-red crosshair by default (mark_last_tap=true).
+4. Post-action state: phone_tap, phone_swipe, phone_tap_and_type, phone_keyevent and phone_key default to return_state="none": inject-only with settle_ms=0, the fastest path (~25-35ms), for callers that verify via CDP/screenshots or issue a separate observation at key checkpoints. Explicit return_state="auto" opts into adaptive polling (stable changed tree, waits through slow transitions, ~350ms no-change confirmation, 800ms max window); explicit diff/tree wait a fixed settle_ms (default 350; avoid a separate observation unless degraded); screenshot captures the frame. phone_tap_and_type still returns verified readback even with none. phone_screenshot marks the last tap with a light-red crosshair by default (mark_last_tap=true).
 5. UI trees are incremental after the first frame (+ added, ~ changed, - removed); pass full=true to force a full tree. If a screenshot returns protected_screen=true and need_user_takeover=true (all-black secure surface or system secure-window error), stop automation and hand off to the user.
 6. Browser/WebView pages (Edge, Bing, JD, etc.): prefer cdp_list_sockets -> cdp_list_targets -> cdp_command (~20ms direct DOM control, zero screenshots).
 7. Native Android UI: prefer phone_ui_tree (<50ms) + phone_tap_node / phone_scroll_node / phone_tap_and_type. Use phone_screenshot(annotate=true) when visual layout or unlabeled icons are needed (numbered [id] boxes map directly to phone_tap_node), and crop=[x1,y1,x2,y2] for fine details.
@@ -1920,7 +1920,7 @@ func rawToolDefinitions() []map[string]any {
 		},
 		{
 			"name":        "phone_tap",
-			"description": "Tap on screen coordinates. coord_space defaults to norm1000 (0..1000 normalized to the target display's current width/height); physical and image are also supported. return_state defaults to auto (adaptive post-action state: early return on stable change, waits for slow transitions); none is fastest and settles 0ms; explicit diff/tree wait fixed settle_ms (350ms default).",
+			"description": "Tap on screen coordinates. coord_space defaults to norm1000 (0..1000 normalized to the target display's current width/height); physical and image are also supported. return_state defaults to none (inject-only fast path, settle_ms 0; fastest); auto is opt-in adaptive state; explicit diff/tree wait fixed settle_ms (350ms default).",
 			"inputSchema": map[string]any{
 				"type": "object",
 				"properties": map[string]any{
@@ -1953,7 +1953,7 @@ func rawToolDefinitions() []map[string]any {
 		},
 		{
 			"name":        "phone_swipe",
-			"description": "Swipe from (x1, y1) to (x2, y2) over duration_ms milliseconds (optional display_id). coord_space defaults to norm1000. return_state defaults to auto (adaptive post-action state); none is fastest; explicit diff/tree wait fixed settle_ms (350ms default).",
+			"description": "Swipe from (x1, y1) to (x2, y2) over duration_ms milliseconds (optional display_id). coord_space defaults to norm1000. return_state defaults to none (fastest inject-only); auto is opt-in adaptive state; explicit diff/tree wait fixed settle_ms (350ms default).",
 			"inputSchema": map[string]any{
 				"type": "object",
 				"properties": map[string]any{
@@ -1973,7 +1973,7 @@ func rawToolDefinitions() []map[string]any {
 		},
 		{
 			"name":        "phone_keyevent",
-			"description": "Send an Android keyevent (HOME, BACK, RECENTS, ENTER, DEL, PASTE, etc.) to display_id (default 0). return_state defaults to auto (adaptive post-action state); none is fastest; explicit diff/tree wait fixed settle_ms (350ms default).",
+			"description": "Send an Android keyevent (HOME, BACK, RECENTS, ENTER, DEL, PASTE, etc.) to display_id (default 0). return_state defaults to none (fastest inject-only); auto is opt-in adaptive state; explicit diff/tree wait fixed settle_ms (350ms default).",
 			"inputSchema": map[string]any{
 				"type": "object",
 				"properties": map[string]any{
@@ -1987,7 +1987,7 @@ func rawToolDefinitions() []map[string]any {
 		},
 		{
 			"name":        "phone_key",
-			"description": "Alias of phone_keyevent: send an Android keyevent (HOME, BACK, RECENTS, ENTER, DEL, PASTE, etc.) with return_state (default auto; none fastest) and settle_ms.",
+			"description": "Alias of phone_keyevent: send an Android keyevent (HOME, BACK, RECENTS, ENTER, DEL, PASTE, etc.) with return_state (default none; auto opt-in adaptive) and settle_ms.",
 			"inputSchema": map[string]any{
 				"type": "object",
 				"properties": map[string]any{
@@ -2121,7 +2121,7 @@ func rawToolDefinitions() []map[string]any {
 		},
 		{
 			"name":        "phone_tap_and_type",
-			"description": "Tap an input field (by node_id from phone_ui_tree on the target display, or x/y in coord_space default norm1000), wait briefly for focus, and type UTF-8 text. With a node_id it verifies by reading back the node after 150ms (verified: true/false). return_state defaults to auto (adaptive post-action state); none is fastest while still returning verified; explicit diff/tree wait fixed settle_ms (350ms default).",
+			"description": "Tap an input field (by node_id from phone_ui_tree on the target display, or x/y in coord_space default norm1000), wait briefly for focus, and type UTF-8 text. With a node_id it verifies by reading back the node after 150ms (verified: true/false). return_state defaults to none (fastest inject-only; verified is still returned); auto is opt-in adaptive state; explicit diff/tree wait fixed settle_ms (350ms default).",
 			"inputSchema": map[string]any{
 				"type": "object",
 				"properties": map[string]any{

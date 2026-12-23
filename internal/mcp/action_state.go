@@ -73,7 +73,7 @@ func normalizeReturnState(s string) string {
 	case "none", "auto", "diff", "tree", "screenshot":
 		return strings.ToLower(strings.TrimSpace(s))
 	default:
-		return "auto"
+		return "none"
 	}
 }
 
@@ -104,7 +104,7 @@ func settleMsFromArgs(args map[string]any) int {
 }
 
 func returnStateFromArgs(args map[string]any) string {
-	return normalizeReturnState(getString(args, "return_state", "auto"))
+	return normalizeReturnState(getString(args, "return_state", "none"))
 }
 
 func screenHashFromTree(tree *backend.UITreeResult) string {

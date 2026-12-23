@@ -1165,9 +1165,9 @@ func TestActionReturnStateAndVerifiedInput(t *testing.T) {
 	}
 }
 
-// Default return_state is auto: a stable changed tree returns early instead of
-// waiting the old fixed 350ms settle (or the 800ms max window).
-func TestDefaultAutoAdaptiveEarlyReturnOnChange(t *testing.T) {
+// Opt-in auto: a stable changed tree returns early instead of waiting the old
+// fixed 350ms settle (or the 800ms max window).
+func TestAutoAdaptiveEarlyReturnOnChange(t *testing.T) {
 	_, be, _, ts := newTestServer(t)
 	tok := "test-secret-token-123456"
 	if env, body := callToolInTest(t, ts, tok, 1, "phone_ui_tree", map[string]any{"full": true}); env.Result.IsError {
@@ -1187,14 +1187,14 @@ func TestDefaultAutoAdaptiveEarlyReturnOnChange(t *testing.T) {
 	be.mu.Unlock()
 
 	start := time.Now()
-	env, body := callToolInTest(t, ts, tok, 2, "phone_tap", map[string]any{"x": 500, "y": 500})
+	env, body := callToolInTest(t, ts, tok, 2, "phone_tap", map[string]any{"x": 500, "y": 500, "return_state": "auto"})
 	elapsed := time.Since(start)
 	if env.Result.IsError {
 		t.Fatalf("default auto phone_tap failed: %s", body)
 	}
 	meta := textMeta(t, env)
 	if meta["return_state"] != "auto" || meta["state_kind"] != "diff" || meta["state_mode"] != "diff" {
-		t.Fatalf("expected default auto diff state, got %+v", meta)
+		t.Fatalf("expected auto diff state, got %+v", meta)
 	}
 	if meta["state_degraded"] == true || meta["state_auto"] != true || meta["state_no_change"] == true {
 		t.Fatalf("expected adaptive changed state, got %+v", meta)
@@ -1207,6 +1207,47 @@ func TestDefaultAutoAdaptiveEarlyReturnOnChange(t *testing.T) {
 	}
 	if w, _ := meta["state_wait_ms"].(float64); w <= 0 || w > 650 {
 		t.Fatalf("unexpected adaptive wait time: %v", meta["state_wait_ms"])
+	}
+}
+
+// Default return_state is none: inject-only, settle_ms 0, one metadata block,
+// no post-action UI tree read even when the action changed the screen.
+func TestDefaultReturnStateIsFastNone(t *testing.T) {
+	_, be, _, ts := newTestServer(t)
+	tok := "test-secret-token-123456"
+	if env, body := callToolInTest(t, ts, tok, 1, "phone_ui_tree", map[string]any{"full": true}); env.Result.IsError {
+		t.Fatalf("baseline ui_tree failed: %s", body)
+	}
+	be.mu.Lock()
+	be.afterTapTree = &backend.UITreeResult{
+		Package: "com.microsoft.emmx", Activity: ".Main",
+		Nodes:     []backend.UINode{{ID: 1, Type: "Button", Label: "确认", Bounds: [4]int{100, 200, 300, 280}}},
+		NodeCount: 1, ScreenWidth: 1080, ScreenHeight: 2400, Text: "[1] Button: 确认",
+	}
+	callsBefore := be.uiTreeCalls
+	be.mu.Unlock()
+
+	start := time.Now()
+	env, body := callToolInTest(t, ts, tok, 2, "phone_tap", map[string]any{"x": 500, "y": 500})
+	elapsed := time.Since(start)
+	if env.Result.IsError {
+		t.Fatalf("default none phone_tap failed: %s", body)
+	}
+	meta := textMeta(t, env)
+	if meta["return_state"] != "none" || meta["settle_ms"] != float64(0) || meta["state_kind"] != "none" {
+		t.Fatalf("expected fast none metadata, got %+v", meta)
+	}
+	if len(env.Result.Content) != 1 || strings.Contains(string(body), "Post-action state") {
+		t.Fatalf("default none must not attach post-action state: %+v", env.Result.Content)
+	}
+	be.mu.Lock()
+	callsAfter := be.uiTreeCalls
+	be.mu.Unlock()
+	if callsAfter != callsBefore {
+		t.Fatalf("default none fetched %d extra UI tree(s)", callsAfter-callsBefore)
+	}
+	if elapsed > 400*time.Millisecond {
+		t.Fatalf("default none should be fast, elapsed=%v", elapsed)
 	}
 }
 
