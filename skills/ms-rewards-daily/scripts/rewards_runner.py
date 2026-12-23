@@ -309,6 +309,17 @@ DISPLAY_SCOPED_TOOLS = {
     "phone_open_deeplink",
 }
 
+# This runner does its own verification via CDP DOM reads and screenshots, so it
+# never consumes post-action state. Explicit none + settle_ms=0 keeps each tap
+# on the inject-only fast path (no 350ms settle, no extra UI tree read).
+FAST_STATE_FREE_ACTIONS = {
+    "phone_tap",
+    "phone_swipe",
+    "phone_keyevent",
+    "phone_key",
+    "phone_tap_and_type",
+}
+
 
 class MCPClient:
     def __init__(self, base_url: str, token: str, display_id: int = 0):
@@ -459,6 +470,9 @@ class MCPClient:
 
     def call(self, name: str, args: dict = None) -> dict:
         call_args = dict(args or {})
+        if name in FAST_STATE_FREE_ACTIONS:
+            call_args.setdefault("return_state", "none")
+            call_args.setdefault("settle_ms", 0)
         if self.display_id > 0 and name in DISPLAY_SCOPED_TOOLS and "display_id" not in call_args:
             if name == "phone_launch_app":
                 pkg = str(call_args.get("package") or "").strip()

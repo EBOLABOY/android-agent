@@ -41,7 +41,7 @@ description: >-
 ## 交互协议（v1.5.0 新增）
 
 - **坐标系**：`coord_space` 默认 **`norm1000`**，`x,y ∈ [0,1000]` 按目标屏当前宽高映射（自动适配主屏横竖屏、虚拟屏与 `display_id`）；越界报错。`"image"`（截图相对坐标）与 `"physical"` 仍兼容。旧硬编码物理坐标须改用 `norm1000` 比例或显式 `"physical"`。
-- **单次动作返回状态**：`phone_tap`、`phone_swipe`、`phone_tap_and_type`、`phone_keyevent`、`phone_key` 支持 `return_state: "none"|"diff"|"tree"|"screenshot"`（默认 `"diff"`）与 `settle_ms`（默认 350，0..5000）。动作后在**同一响应**附最新状态，无需再额外调用一次感知；若目标屏无 UI 树，`diff` 自动降级为 `none`（元数据会标明），指定 `screenshot` 时仍返回截图。`return_state="screenshot"` 会自动带最近点击准星。
+- **单次动作返回状态**：`phone_tap` 等 5 个动作支持 `return_state: "auto"|"none"|"diff"|"tree"|"screenshot"`（默认 `"auto"`）与 `settle_ms`（0..5000）。`auto` 自适应：变化稳定即返回，慢跳转等新树就绪，约 350ms 确认无变化，最多等 800ms；`none` 最快（只注入，`settle_ms` 默认 0）；`diff/tree/screenshot` 固定等待（默认 350ms）。同一响应附状态；无树时 `auto/diff` 降级 `none`，`screenshot` 仍返图并带准星。
 - **点击准星**：`phone_screenshot(width, quality, annotate, mark_last_tap=true, display_id=...)` 默认在最近一次 tap/double_tap/long_press/tap_node/tap_and_type 位置画淡红十字准星，辅助模型纠偏；`mark_last_tap=false` 可关闭。
 - **增量 ScreenDiff**：`phone_ui_tree(display_id, full=false, ...)` 首帧/页面包名或 Activity 切换/变更节点占比 >50% 时自动返回全量树；否则只返回 `+` 新增、`~` 变化、`-` 消失行；无变化返回 `ScreenDiff: no changes (N nodes)`。`full=true` 可强制全量。**节点的 `[id]` 始终对应当前最新树**，可直接用于 `phone_tap_node` / `phone_tap_and_type(node_id)`。
 - **LoopGuard**：按 `tool + normalized_args + screenHash` 统计重复调用、连续无界面变化（noEffect）与连续失败；连续 3 次在结果中注入纠偏提示，6 次熔断返回错误。收到 `LoopGuard:` 时停止原调用，先看 `phone_ui_tree` / `phone_screenshot` 或换策略。
