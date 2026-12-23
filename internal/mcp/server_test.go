@@ -50,6 +50,8 @@ type fakeBackend struct {
 	uiTreeDelay      time.Duration
 	uiTreeCalls      int
 	uiTreeErr        error
+	uiTreeFunc       func(call int) (*backend.UITreeResult, error)
+	afterTapTree     *backend.UITreeResult
 	tapDelay         time.Duration
 	customTree       *backend.UITreeResult
 	blackShot        bool
@@ -192,6 +194,9 @@ func (f *fakeBackend) TapOnDisplay(_ context.Context, displayID, x, y int) error
 	f.mu.Lock()
 	f.lastDisplayID = displayID
 	f.lastTap = [2]int{x, y}
+	if f.afterTapTree != nil {
+		f.customTree = f.afterTapTree
+	}
 	if displayID > 0 {
 		f.lastTouchMethod = "vdisplay-helper"
 	}
@@ -382,10 +387,15 @@ func (f *fakeBackend) UITree(_ context.Context, _ backend.UITreeOptions) (*backe
 	delay := f.uiTreeDelay
 	custom := f.customTree
 	uiErr := f.uiTreeErr
+	hook := f.uiTreeFunc
 	f.uiTreeCalls++
+	callNum := f.uiTreeCalls
 	f.mu.Unlock()
 	if delay > 0 {
 		time.Sleep(delay)
+	}
+	if hook != nil {
+		return hook(callNum)
 	}
 	if uiErr != nil {
 		return nil, uiErr
@@ -1105,7 +1115,7 @@ func TestActionReturnStateAndVerifiedInput(t *testing.T) {
 	_, be, _, ts := newTestServer(t)
 	tok := "test-secret-token-123456"
 
-	env, body := callToolInTest(t, ts, tok, 1, "phone_tap", map[string]any{"x": 500, "y": 500})
+	env, body := callToolInTest(t, ts, tok, 1, "phone_tap", map[string]any{"x": 500, "y": 500, "return_state": "diff", "settle_ms": 0})
 	if env.Result.IsError {
 		t.Fatalf("phone_tap with default return_state failed: %s", body)
 	}
@@ -1121,7 +1131,7 @@ func TestActionReturnStateAndVerifiedInput(t *testing.T) {
 		t.Fatalf("expected first-frame full state in post-action state, got %q", stateText)
 	}
 
-	env, body = callToolInTest(t, ts, tok, 2, "phone_tap_and_type", map[string]any{"node_id": 2, "text": "你好世界", "wait_ms": 0})
+	env, body = callToolInTest(t, ts, tok, 2, "phone_tap_and_type", map[string]any{"node_id": 2, "text": "你好世界", "wait_ms": 0, "return_state": "diff", "settle_ms": 0})
 	if env.Result.IsError {
 		t.Fatalf("phone_tap_and_type failed: %s", body)
 	}
@@ -1152,6 +1162,150 @@ func TestActionReturnStateAndVerifiedInput(t *testing.T) {
 	env, body = callToolInTest(t, ts, tok, 4, "phone_device_info", nil)
 	if env.Result.IsError || !strings.Contains(string(body), "version") || !strings.Contains(string(body), "guard") {
 		t.Fatalf("phone_device_info alias failed: %s", body)
+	}
+}
+
+// Default return_state is auto: a stable changed tree returns early instead of
+// waiting the old fixed 350ms settle (or the 800ms max window).
+func TestDefaultAutoAdaptiveEarlyReturnOnChange(t *testing.T) {
+	_, be, _, ts := newTestServer(t)
+	tok := "test-secret-token-123456"
+	if env, body := callToolInTest(t, ts, tok, 1, "phone_ui_tree", map[string]any{"full": true}); env.Result.IsError {
+		t.Fatalf("baseline ui_tree failed: %s", body)
+	}
+	be.mu.Lock()
+	be.afterTapTree = &backend.UITreeResult{
+		Package: "com.microsoft.emmx", Activity: ".Main",
+		Nodes: []backend.UINode{
+			{ID: 1, Type: "Button", Label: "确认", Bounds: [4]int{100, 200, 300, 280}},
+			{ID: 2, Type: "EditText", Label: "搜索", Bounds: [4]int{50, 100, 950, 180}},
+			{ID: 3, Type: "Button", Label: "新增按钮", Bounds: [4]int{400, 500, 700, 580}},
+		},
+		NodeCount: 3, RawCount: 20, ScreenWidth: 1080, ScreenHeight: 2400,
+		Text: "[1] Button: 确认\n[2] EditText: 搜索\n[3] Button: 新增按钮",
+	}
+	be.mu.Unlock()
+
+	start := time.Now()
+	env, body := callToolInTest(t, ts, tok, 2, "phone_tap", map[string]any{"x": 500, "y": 500})
+	elapsed := time.Since(start)
+	if env.Result.IsError {
+		t.Fatalf("default auto phone_tap failed: %s", body)
+	}
+	meta := textMeta(t, env)
+	if meta["return_state"] != "auto" || meta["state_kind"] != "diff" || meta["state_mode"] != "diff" {
+		t.Fatalf("expected default auto diff state, got %+v", meta)
+	}
+	if meta["state_degraded"] == true || meta["state_auto"] != true || meta["state_no_change"] == true {
+		t.Fatalf("expected adaptive changed state, got %+v", meta)
+	}
+	if !strings.Contains(string(body), "Post-action state") || !strings.Contains(string(body), "+ [3]") {
+		t.Fatalf("expected incremental post-action state, got: %s", body)
+	}
+	if elapsed > 700*time.Millisecond {
+		t.Fatalf("default auto did not early-exit on changed state: elapsed=%v meta=%+v", elapsed, meta)
+	}
+	if w, _ := meta["state_wait_ms"].(float64); w <= 0 || w > 650 {
+		t.Fatalf("unexpected adaptive wait time: %v", meta["state_wait_ms"])
+	}
+}
+
+// auto waits through an empty page-transition tree and returns the slow new
+// tree once it is usable, instead of degrading at the old 350ms mark.
+func TestAutoReturnStateWaitsThroughSlowTransition(t *testing.T) {
+	_, be, _, ts := newTestServer(t)
+	tok := "test-secret-token-123456"
+	if env, body := callToolInTest(t, ts, tok, 1, "phone_ui_tree", map[string]any{"full": true}); env.Result.IsError {
+		t.Fatalf("baseline ui_tree failed: %s", body)
+	}
+	transitionTree := &backend.UITreeResult{
+		Package: "com.microsoft.emmx", Activity: ".Main",
+		Nodes: []backend.UINode{
+			{ID: 1, Type: "Button", Label: "确认", Bounds: [4]int{100, 200, 300, 280}},
+			{ID: 2, Type: "EditText", Label: "搜索", Bounds: [4]int{50, 100, 950, 180}},
+			{ID: 3, Type: "Button", Label: "新增按钮", Bounds: [4]int{400, 500, 700, 580}},
+		},
+		NodeCount: 3, RawCount: 20, ScreenWidth: 1080, ScreenHeight: 2400,
+		Text: "[1] Button: 确认\n[2] EditText: 搜索\n[3] Button: 新增按钮",
+	}
+	be.mu.Lock()
+	be.uiTreeFunc = func(call int) (*backend.UITreeResult, error) {
+		if call == 2 {
+			return &backend.UITreeResult{Package: "com.microsoft.emmx", Activity: ".Main", Empty: true}, nil
+		}
+		return transitionTree, nil
+	}
+	be.mu.Unlock()
+
+	start := time.Now()
+	env, body := callToolInTest(t, ts, tok, 2, "phone_tap", map[string]any{"x": 500, "y": 500, "return_state": "auto"})
+	elapsed := time.Since(start)
+	if env.Result.IsError {
+		t.Fatalf("auto tap across slow transition failed: %s", body)
+	}
+	meta := textMeta(t, env)
+	if meta["state_degraded"] == true || meta["state_kind"] != "diff" || meta["state_mode"] != "diff" {
+		t.Fatalf("expected usable diff after slow transition, got %+v", meta)
+	}
+	if meta["state_nodes"] != float64(3) || meta["state_added"] != float64(1) || meta["state_auto"] != true {
+		t.Fatalf("unexpected slow-transition state metadata: %+v", meta)
+	}
+	if elapsed > 750*time.Millisecond {
+		t.Fatalf("slow transition auto did not stabilize early enough: elapsed=%v meta=%+v", elapsed, meta)
+	}
+	be.mu.Lock()
+	calls := be.uiTreeCalls
+	be.mu.Unlock()
+	if calls != 4 {
+		t.Fatalf("expected 1 baseline + empty + changed + stable polls = 4 tree calls, got %d", calls)
+	}
+}
+
+func TestAutoReturnStateNoChangeAndDegraded(t *testing.T) {
+	tok := "test-secret-token-123456"
+
+	// Stable unchanged tree: auto confirms no-change within the explicit window.
+	_, _, _, ts := newTestServer(t)
+	if env, body := callToolInTest(t, ts, tok, 1, "phone_ui_tree", map[string]any{"full": true}); env.Result.IsError {
+		t.Fatalf("baseline ui_tree failed: %s", body)
+	}
+	start := time.Now()
+	env, body := callToolInTest(t, ts, tok, 2, "phone_tap", map[string]any{"x": 500, "y": 500, "return_state": "auto", "settle_ms": 150})
+	elapsed := time.Since(start)
+	if env.Result.IsError {
+		t.Fatalf("auto no-change tap failed: %s", body)
+	}
+	meta := textMeta(t, env)
+	if meta["state_degraded"] == true || meta["state_kind"] != "diff" || meta["state_no_change"] != true || meta["state_auto"] != true {
+		t.Fatalf("expected confirmed no-change state, got %+v", meta)
+	}
+	if !strings.Contains(string(body), "no changes") {
+		t.Fatalf("expected no-change diff text, got: %s", body)
+	}
+	if elapsed < 100*time.Millisecond || elapsed > 600*time.Millisecond {
+		t.Fatalf("unexpected no-change auto elapsed=%v meta=%+v", elapsed, meta)
+	}
+	// Empty/error trees throughout the adaptive window degrade as before, but
+	// only after the max window (150ms explicit here) rather than immediately.
+	srv2, be2, _, ts2 := newTestServer(t)
+	be2.mu.Lock()
+	be2.uiTreeErr = fmt.Errorf("ui tree down")
+	be2.mu.Unlock()
+	start = time.Now()
+	env, body = callToolInTest(t, ts2, tok, 1, "phone_tap", map[string]any{"x": 500, "y": 500, "return_state": "auto", "settle_ms": 150})
+	elapsed = time.Since(start)
+	if env.Result.IsError {
+		t.Fatalf("degraded auto tap failed unexpectedly: %s", body)
+	}
+	meta = textMeta(t, env)
+	if meta["state_degraded"] != true || meta["state_kind"] != "none" || meta["state_requested"] != "auto" || meta["return_state"] != "auto" {
+		t.Fatalf("expected degraded auto metadata, got %+v", meta)
+	}
+	if elapsed < 120*time.Millisecond || elapsed > 650*time.Millisecond {
+		t.Fatalf("unexpected degraded auto elapsed=%v meta=%+v", elapsed, meta)
+	}
+	if got := srv2.getScreenHash(0); got != "" {
+		t.Fatalf("degraded auto should clear stale screen hash, got %q", got)
 	}
 }
 
@@ -1364,10 +1518,14 @@ func TestReturnStateNoneDoesNotRefreshOrConsumeDiffBaseline(t *testing.T) {
 	be.mu.Unlock()
 
 	env, body := callToolInTest(t, ts, tok, 2, "phone_tap", map[string]any{
-		"x": 500, "y": 500, "return_state": "none", "settle_ms": 0,
+		"x": 500, "y": 500, "return_state": "none",
 	})
 	if env.Result.IsError {
 		t.Fatalf("phone_tap(return_state=none) failed: %s", body)
+	}
+	noneMeta := textMeta(t, env)
+	if noneMeta["settle_ms"] != float64(0) || noneMeta["return_state"] != "none" || noneMeta["state_kind"] != "none" {
+		t.Fatalf("return_state=none should default to settle_ms=0 and state_kind=none, got %+v", noneMeta)
 	}
 	be.mu.Lock()
 	callsAfter := be.uiTreeCalls

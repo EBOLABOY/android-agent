@@ -31,8 +31,32 @@ var actionTools = map[string]bool{
 	"phone_open_deeplink": true,
 }
 
+// returnStateTools are the action tools whose handler uses finishAction and
+// therefore understands return_state/settle_ms. Other action tools (double tap,
+// long press, node taps, input text, launches) keep the legacy post-action
+// observation path in callTool.
+var returnStateTools = map[string]bool{
+	"phone_tap":          true,
+	"phone_swipe":        true,
+	"phone_keyevent":     true,
+	"phone_key":          true,
+	"phone_tap_and_type": true,
+}
+
+const (
+	defaultSettleMs       = 350
+	defaultAutoMaxWaitMs  = 800
+	autoNoChangeConfirmMs = 350
+	autoInitialWaitMs     = 70
+	autoPollIntervalMs    = 70
+)
+
 func isActionTool(name string) bool {
 	return actionTools[name]
+}
+
+func actionSupportsReturnState(name string) bool {
+	return returnStateTools[name]
 }
 
 func loopGuardExempt(name string) bool {
@@ -46,12 +70,10 @@ func loopGuardExempt(name string) bool {
 
 func normalizeReturnState(s string) string {
 	switch strings.ToLower(strings.TrimSpace(s)) {
-	case "none", "diff", "tree", "screenshot":
+	case "none", "auto", "diff", "tree", "screenshot":
 		return strings.ToLower(strings.TrimSpace(s))
-	case "":
-		return "diff"
 	default:
-		return "diff"
+		return "auto"
 	}
 }
 
@@ -66,11 +88,23 @@ func clampSettleMs(ms int) int {
 }
 
 func settleMsFromArgs(args map[string]any) int {
-	return clampSettleMs(getInt(args, "settle_ms", 350))
+	if _, ok := args["settle_ms"]; ok {
+		return clampSettleMs(getInt(args, "settle_ms", 0))
+	}
+	switch returnStateFromArgs(args) {
+	case "none":
+		// Fast path: return as soon as the action is injected.
+		return 0
+	case "auto":
+		// Maximum adaptive wait window for slow transitions.
+		return defaultAutoMaxWaitMs
+	default:
+		return defaultSettleMs
+	}
 }
 
 func returnStateFromArgs(args map[string]any) string {
-	return normalizeReturnState(getString(args, "return_state", "diff"))
+	return normalizeReturnState(getString(args, "return_state", "auto"))
 }
 
 func screenHashFromTree(tree *backend.UITreeResult) string {
@@ -248,17 +282,29 @@ func sleepCtx(ctx context.Context, d time.Duration) error {
 	}
 }
 
-// finishAction waits for UI settling and builds the single MCP response that
-// carries action metadata plus optional post-action state. For "diff", if the
-// target display has no usable UI tree, the state gracefully degrades to none.
+// finishAction builds the single MCP response carrying action metadata plus
+// optional post-action state.
+//
+//   - none: return immediately after injection (settle_ms defaults to 0).
+//   - auto (default): adaptively poll the UI tree; return as soon as a changed
+//     tree is stable (calculator-style updates) or wait for a slow page
+//     transition to become usable; a stable unchanged screen confirms no-change
+//     after ~350ms, and a completely empty tree waits up to settle_ms (800ms
+//     default) before degrading. Explicit settle_ms is the maximum wait window.
+//   - diff/tree: fixed settle_ms wait (350ms default) then one tree read.
+//   - screenshot: fixed settle_ms wait then screenshot capture.
 func (s *Server) finishAction(ctx context.Context, displayID int, meta map[string]any, returnState string, settleMs int) map[string]any {
 	rs := normalizeReturnState(returnState)
 	clamped := clampSettleMs(settleMs)
+	meta["settle_ms"] = clamped
+	meta["return_state"] = rs
+
+	if rs == "auto" {
+		return s.finishActionAuto(ctx, displayID, meta, clamped)
+	}
 	if err := s.waitAfterAction(ctx, clamped); err != nil {
 		return textErrorResult(err.Error())
 	}
-	meta["settle_ms"] = clamped
-	meta["return_state"] = rs
 
 	switch rs {
 	case "none":
@@ -268,54 +314,9 @@ func (s *Server) finishAction(ctx context.Context, displayID int, meta map[strin
 	case "diff", "tree":
 		tree, err := s.fetchUITree(ctx, displayID, backend.UITreeOptions{})
 		if err != nil || tree == nil || (tree.Empty && rs == "diff") {
-			meta["state_kind"] = "none"
-			meta["state_requested"] = rs
-			meta["state_degraded"] = true
-			// Do not leave a stale pre-action hash behind: with no tree there is
-			// no reliable post-action observation for LoopGuard noEffect.
-			s.clearScreenHash(displayID)
-			if err != nil {
-				meta["state_note"] = "UI tree unavailable: " + err.Error()
-			} else {
-				meta["state_note"] = "target display has no usable UI tree; state omitted"
-			}
-			return textJSONResult(meta, false)
+			return s.degradedTreeStateResult(displayID, meta, rs, err)
 		}
-		snap := snapshotFromUITree(tree)
-		opaque := len(tree.Nodes) == 0 && strings.TrimSpace(tree.Text) != ""
-		var diffRes backend.ScreenDiffResult
-		if !opaque {
-			diffRes = s.screenDiffer.Update(displayID, snap)
-		} else {
-			diffRes = backend.ScreenDiffResult{Mode: "full", Full: true, Text: tree.Text}
-		}
-		s.setScreenHash(displayID, screenHashFromTree(tree))
-		stateText := diffRes.Text
-		if rs == "tree" || opaque {
-			meta["state_kind"] = "tree"
-			meta["state_mode"] = "full"
-			stateText = tree.Text
-			if rs == "diff" {
-				meta["state_kind"] = "diff"
-				meta["state_full"] = true
-			}
-		} else {
-			meta["state_kind"] = "diff"
-			meta["state_mode"] = diffRes.Mode
-			meta["state_full"] = diffRes.Full
-		}
-		meta["state_nodes"] = tree.NodeCount
-		meta["state_added"] = diffRes.Added
-		meta["state_modified"] = diffRes.Modified
-		meta["state_removed"] = diffRes.Removed
-		meta["state_changed"] = diffRes.Changed
-		meta["state_total"] = diffRes.Total
-		b, _ := json.Marshal(meta)
-		content := []map[string]any{
-			{"type": "text", "text": string(b)},
-			{"type": "text", "text": fmt.Sprintf("Post-action state (%s, %s):\n%s", meta["state_kind"], meta["state_mode"], stateText)},
-		}
-		return map[string]any{"content": content, "isError": false}
+		return s.buildTreeStateResult(displayID, meta, rs, tree)
 
 	case "screenshot":
 		shotMeta, shotContent, err := s.takeScreenshot(ctx, screenshotRequest{
@@ -364,6 +365,160 @@ func (s *Server) finishAction(ctx context.Context, displayID int, meta map[strin
 		meta["state_kind"] = "none"
 		return textJSONResult(meta, false)
 	}
+}
+
+func (s *Server) degradedTreeStateResult(displayID int, meta map[string]any, rs string, err error) map[string]any {
+	meta["state_kind"] = "none"
+	meta["state_requested"] = rs
+	meta["state_degraded"] = true
+	// Do not leave a stale pre-action hash behind: with no tree there is no
+	// reliable post-action observation for LoopGuard noEffect.
+	s.clearScreenHash(displayID)
+	if err != nil {
+		meta["state_note"] = "UI tree unavailable: " + err.Error()
+	} else {
+		meta["state_note"] = "target display has no usable UI tree; state omitted"
+	}
+	return textJSONResult(meta, false)
+}
+
+// buildTreeStateResult applies the ScreenDiffer baseline and formats a
+// post-action state from an already-fetched tree.
+func (s *Server) buildTreeStateResult(displayID int, meta map[string]any, rs string, tree *backend.UITreeResult) map[string]any {
+	snap := snapshotFromUITree(tree)
+	opaque := len(tree.Nodes) == 0 && strings.TrimSpace(tree.Text) != ""
+	var diffRes backend.ScreenDiffResult
+	if !opaque {
+		diffRes = s.screenDiffer.Update(displayID, snap)
+	} else {
+		diffRes = backend.ScreenDiffResult{Mode: "full", Full: true, Text: tree.Text}
+	}
+	s.setScreenHash(displayID, screenHashFromTree(tree))
+	stateText := diffRes.Text
+	if rs == "tree" || opaque {
+		meta["state_kind"] = "tree"
+		meta["state_mode"] = "full"
+		stateText = tree.Text
+		if rs == "diff" {
+			meta["state_kind"] = "diff"
+			meta["state_full"] = true
+		}
+	} else {
+		meta["state_kind"] = "diff"
+		meta["state_mode"] = diffRes.Mode
+		meta["state_full"] = diffRes.Full
+	}
+	meta["state_nodes"] = tree.NodeCount
+	meta["state_added"] = diffRes.Added
+	meta["state_modified"] = diffRes.Modified
+	meta["state_removed"] = diffRes.Removed
+	meta["state_changed"] = diffRes.Changed
+	meta["state_total"] = diffRes.Total
+	b, _ := json.Marshal(meta)
+	content := []map[string]any{
+		{"type": "text", "text": string(b)},
+		{"type": "text", "text": fmt.Sprintf("Post-action state (%s, %s):\n%s", meta["state_kind"], meta["state_mode"], stateText)},
+	}
+	return map[string]any{"content": content, "isError": false}
+}
+
+// finishActionAuto implements the adaptive post-action observation.
+//
+// The initial delay lets a fast tap/key update render. Polling then exits early
+// once a changed tree is observed twice in a row (stable changed frame), which
+// keeps calculator-like updates far below the old fixed 350ms settle. If the
+// tree stays non-empty and unchanged for autoNoChangeConfirmMs with no
+// empty/error poll, the action is reported as a confirmed no-change. If an
+// empty/error tree is seen (typical of a page transition), polling waits until
+// a usable changed tree appears or the maximum window expires, which prevents
+// the old premature state_degraded at 350ms during slow navigation.
+func (s *Server) finishActionAuto(ctx context.Context, displayID int, meta map[string]any, maxWaitMs int) map[string]any {
+	start := time.Now()
+	beforeHash := s.getScreenHash(displayID)
+	maxWait := time.Duration(clampSettleMs(maxWaitMs)) * time.Millisecond
+	deadline := start.Add(maxWait)
+
+	initial := time.Duration(autoInitialWaitMs) * time.Millisecond
+	if maxWait <= 0 {
+		initial = 0
+	} else if initial > maxWait {
+		initial = maxWait
+	}
+	if err := sleepCtx(ctx, initial); err != nil {
+		return textErrorResult(err.Error())
+	}
+
+	var (
+		bestTree      *backend.UITreeResult
+		bestHash      string
+		lastUsable    *backend.UITreeResult
+		sawChanged    bool
+		sawEmptyOrErr bool
+		lastErr       error
+	)
+	noChangeDeadline := start.Add(time.Duration(autoNoChangeConfirmMs) * time.Millisecond)
+	if noChangeDeadline.After(deadline) {
+		noChangeDeadline = deadline
+	}
+
+	for {
+		if blocked, reason := s.guard.IsActionBlocked(); blocked {
+			return textErrorResult(reason)
+		}
+		tree, err := s.fetchUITree(ctx, displayID, backend.UITreeOptions{})
+		now := time.Now()
+		if err == nil && tree != nil && !tree.Empty {
+			h := screenHashFromTree(tree)
+			lastUsable = tree
+			if beforeHash == "" || h != beforeHash {
+				if sawChanged && h == bestHash {
+					return s.autoTreeResult(displayID, meta, start, tree, true)
+				}
+				sawChanged = true
+				bestTree = tree
+				bestHash = h
+			}
+		} else {
+			sawEmptyOrErr = true
+			if err != nil {
+				lastErr = err
+			}
+		}
+
+		if sawChanged && bestTree != nil {
+			// Use the latest changed tree even if it never stabilized within the window.
+			if !now.Before(deadline) {
+				return s.autoTreeResult(displayID, meta, start, bestTree, true)
+			}
+		} else if !sawEmptyOrErr && lastUsable != nil && !now.Before(noChangeDeadline) {
+			// Stable non-empty tree with no sign of a transition: confirmed no-change.
+			return s.autoTreeResult(displayID, meta, start, lastUsable, false)
+		} else if !now.Before(deadline) {
+			if lastUsable != nil {
+				return s.autoTreeResult(displayID, meta, start, lastUsable, sawChanged)
+			}
+			meta["state_wait_ms"] = time.Since(start).Milliseconds()
+			meta["state_auto"] = true
+			return s.degradedTreeStateResult(displayID, meta, "auto", lastErr)
+		}
+
+		wait := time.Duration(autoPollIntervalMs) * time.Millisecond
+		if remain := time.Until(deadline); remain < wait {
+			wait = remain
+		}
+		if err := sleepCtx(ctx, wait); err != nil {
+			return textErrorResult(err.Error())
+		}
+	}
+}
+
+func (s *Server) autoTreeResult(displayID int, meta map[string]any, start time.Time, tree *backend.UITreeResult, changed bool) map[string]any {
+	meta["state_wait_ms"] = time.Since(start).Milliseconds()
+	meta["state_auto"] = true
+	if !changed {
+		meta["state_no_change"] = true
+	}
+	return s.buildTreeStateResult(displayID, meta, "diff", tree)
 }
 
 func appendTextBlock(result map[string]any, text string) map[string]any {
