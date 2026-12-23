@@ -71,6 +71,7 @@ func (r *stderrRing) String() string {
 
 type kernelRequest struct {
 	Cmd       string `json:"cmd"`
+	DisplayID int    `json:"display_id,omitempty"`
 	Text      string `json:"text,omitempty"`
 	MaxDepth  int    `json:"max_depth,omitempty"`
 	MaxNodes  int    `json:"max_nodes,omitempty"`
@@ -103,14 +104,14 @@ type kernelResponse struct {
 }
 
 type kernelProc struct {
-	cmd     *exec.Cmd
-	stdin   io.WriteCloser
-	stderr  *stderrRing
-	lines   chan string
-	readErr chan error
-	stopCh  chan struct{}
+	cmd      *exec.Cmd
+	stdin    io.WriteCloser
+	stderr   *stderrRing
+	lines    chan string
+	readErr  chan error
+	stopCh   chan struct{}
 	stopOnce sync.Once
-	done    chan struct{}
+	done     chan struct{}
 }
 
 func (p *kernelProc) closeStop() {

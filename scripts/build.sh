@@ -4,17 +4,22 @@ set -euo pipefail
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 GO_BIN="${GO_BIN:-$(command -v go 2>/dev/null || echo /root/router-dashboard/go/bin/go)}"
 SMALI_JAR="${SMALI_JAR:-/usr/share/java/smali.jar}"
+BAKSMALI_JAR="${BAKSMALI_JAR:-/usr/share/java/baksmali.jar}"
 R8_JAR="${R8_JAR:-/opt/android-d8/r8.jar}"
 VERSION="$(sed -n 's/^version=//p' "$ROOT_DIR/ksu-module/module.prop" | head -n 1)"
 VERSION="${VERSION:-v1.3.0}"
 
-echo "==> [1/5] Assembling cliphelper.jar (AgentClip + AgentKernel + VDisplayHelper)"
-mkdir -p "$ROOT_DIR/build/clip/vd-classes" "$ROOT_DIR/build/clip/vd-dex" "$ROOT_DIR/internal/backend" "$ROOT_DIR/ksu-module/bin" "$ROOT_DIR/dist"
-java -jar "$SMALI_JAR" assemble -a 34 -o "$ROOT_DIR/build/clip/classes.dex" "$ROOT_DIR/cliphelper"
+echo "==> [1/5] Assembling single-dex cliphelper.jar (AgentClip + AgentKernel + VDisplayHelper)"
+rm -rf "$ROOT_DIR/build/clip"
+mkdir -p "$ROOT_DIR/build/clip/vd-classes" "$ROOT_DIR/build/clip/vd-dex" "$ROOT_DIR/build/clip/merged-smali" "$ROOT_DIR/internal/backend" "$ROOT_DIR/ksu-module/bin" "$ROOT_DIR/dist"
+# javac+D8 emit VDisplayHelper as a small DEX; disassemble it to smali and merge it with the
+# AgentClip/AgentKernel smali sources so the final helper jar contains exactly one classes.dex.
 javac --release 8 -d "$ROOT_DIR/build/clip/vd-classes" "$ROOT_DIR/cliphelper/VDisplayHelper.java"
 java -cp "$R8_JAR" com.android.tools.r8.D8 --min-api 26 --release --output "$ROOT_DIR/build/clip/vd-dex" "$ROOT_DIR/build/clip/vd-classes/VDisplayHelper.class"
-cp -f "$ROOT_DIR/build/clip/vd-dex/classes.dex" "$ROOT_DIR/build/clip/classes2.dex"
-(cd "$ROOT_DIR/build/clip" && jar cf "$ROOT_DIR/internal/backend/cliphelper.jar" classes.dex classes2.dex)
+java -jar "$BAKSMALI_JAR" disassemble -a 34 -o "$ROOT_DIR/build/clip/merged-smali" "$ROOT_DIR/build/clip/vd-dex/classes.dex"
+cp -f "$ROOT_DIR/cliphelper/"*.smali "$ROOT_DIR/build/clip/merged-smali/"
+java -jar "$SMALI_JAR" assemble -a 34 -o "$ROOT_DIR/build/clip/classes.dex" "$ROOT_DIR/build/clip/merged-smali"
+(cd "$ROOT_DIR/build/clip" && jar cf "$ROOT_DIR/internal/backend/cliphelper.jar" classes.dex)
 
 echo "==> [2/5] Running Go unit & integration tests on host"
 (cd "$ROOT_DIR" && "$GO_BIN" test -v -race ./...)

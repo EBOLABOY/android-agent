@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"image"
+	"image/jpeg"
 	"image/png"
 	"math/rand"
 	"os"
@@ -137,7 +138,9 @@ func (b *ShellBackend) DoubleTap(ctx context.Context, x, y int) error {
 // optionally crops and draws Set-of-Mark [id] bounding boxes from a fresh in-memory UI tree,
 // then scales and JPEG-encodes in pure Go.
 func (b *ShellBackend) ScreenshotWithOptions(ctx context.Context, opts ScreenshotOptions) (*ScreenshotResult, error) {
-	if opts.DisplayID <= 0 && !opts.Annotate && opts.Crop == nil {
+	// Pure fast path only when nothing extra is requested: no display, no crop, no
+	// annotations and no tap marker.
+	if opts.DisplayID <= 0 && !opts.Annotate && opts.Crop == nil && opts.TapMarker == nil {
 		return b.Screenshot(ctx, opts.TargetWidth, opts.Quality)
 	}
 	cctx, cancel := b.withTimeout(ctx)
@@ -145,25 +148,51 @@ func (b *ShellBackend) ScreenshotWithOptions(ctx context.Context, opts Screensho
 
 	start := time.Now()
 	var srcImg image.Image
+	var vdCapture *vdisplayCapture
 	captureMethod := "screencap-raw"
 
 	if opts.DisplayID > 0 {
-		rawOut, err := b.vdisp.CaptureRaw(cctx, opts.DisplayID)
+		// VDisplayHelper compresses the ImageReader frame to JPEG in memory and returns
+		// base64 plus helper-side blank/dimension metadata; no raw frame files are used.
+		cap, err := b.vdisp.Capture(cctx, opts.DisplayID, opts.Quality)
 		if err != nil {
 			return nil, err
 		}
-		rgba, err := imgutil.DecodeRawScreencap(rawOut)
-		if err != nil {
-			return nil, fmt.Errorf("decode virtual display frame: %w", err)
+		vdCapture = cap
+		// Raw-JPEG passthrough: when nothing needs a pixel transform and the helper's
+		// JPEG is already <= the requested target width, avoid decoding and re-encoding
+		// the frame. ProcessImage never upscales, so the helper's bytes are already final.
+		if opts.Crop == nil && !opts.Annotate && opts.TapMarker == nil &&
+			(opts.TargetWidth <= 0 || cap.Width <= opts.TargetWidth) {
+			return &ScreenshotResult{
+				JPEG:            cap.JPEG,
+				Width:           cap.Width,
+				Height:          cap.Height,
+				OrigWidth:       cap.Width,
+				OrigHeight:      cap.Height,
+				CropWidth:       cap.Width,
+				CropHeight:      cap.Height,
+				ProtectedScreen: cap.Blank,
+				ProtectedReason: vdisplayProtectedReason(cap.Blank),
+				DisplayID:       opts.DisplayID,
+				CaptureMethod:   fmt.Sprintf("vdisplay-imagereader-jpeg-passthrough-d%d", opts.DisplayID),
+				ElapsedMs:       time.Since(start).Milliseconds(),
+			}, nil
 		}
-		srcImg = rgba
-		captureMethod = fmt.Sprintf("vdisplay-imagereader-d%d", opts.DisplayID)
+		decoded, err := jpeg.Decode(bytes.NewReader(cap.JPEG))
+		if err != nil {
+			return nil, fmt.Errorf("decode virtual display jpeg: %w", err)
+		}
+		srcImg = decoded
+		captureMethod = fmt.Sprintf("vdisplay-imagereader-jpeg-d%d", opts.DisplayID)
 	}
 
 	var boxes []imgutil.AnnotationBox
 	var uiText string
-	if opts.Annotate && opts.DisplayID <= 0 {
-		if treeRes, err := b.UITree(cctx, UITreeOptions{}); err == nil && treeRes != nil {
+	if opts.Annotate {
+		// Set-of-Mark annotations work for any display; boxes and node ids come from
+		// that display's own UI tree cache.
+		if treeRes, err := b.UITreeForDisplay(cctx, opts.DisplayID, UITreeOptions{}); err == nil && treeRes != nil {
 			uiText = treeRes.Text
 			boxes = make([]imgutil.AnnotationBox, 0, len(treeRes.Nodes))
 			for _, n := range treeRes.Nodes {
@@ -193,11 +222,26 @@ func (b *ShellBackend) ScreenshotWithOptions(ctx context.Context, opts Screensho
 		}
 	}
 
+	// Protected-screen detection happens before overlays. For virtual displays the
+	// helper already sampled the raw RGBA frame (32x32 grid) before JPEG compression;
+	// main-display captures use the decoded raw frame.
+	protected := imgutil.ProtectedScreenResult{}
+	if vdCapture != nil {
+		protected.Protected = vdCapture.Blank
+		protected.NeedUserTakeover = vdCapture.Blank
+		if vdCapture.Blank {
+			protected.Reason = vdisplayProtectedReason(true)
+		}
+	} else {
+		protected = imgutil.DetectProtectedScreenImage(srcImg)
+	}
+
 	proc, err := imgutil.ProcessImage(srcImg, imgutil.ProcessOptions{
 		TargetWidth: opts.TargetWidth,
 		Quality:     opts.Quality,
 		Crop:        opts.Crop,
 		Annotations: boxes,
+		TapMarker:   opts.TapMarker,
 	})
 	if err != nil {
 		return nil, err
@@ -211,34 +255,44 @@ func (b *ShellBackend) ScreenshotWithOptions(ctx context.Context, opts Screensho
 	}
 
 	return &ScreenshotResult{
-		JPEG:           proc.JPEG,
-		Width:          proc.Width,
-		Height:         proc.Height,
-		OrigWidth:      proc.OrigWidth,
-		OrigHeight:     proc.OrigHeight,
-		CropX:          proc.CropX,
-		CropY:          proc.CropY,
-		CropWidth:      proc.CropWidth,
-		CropHeight:     proc.CropHeight,
-		AnnotatedCount: proc.AnnotatedCount,
-		UITreeText:     uiText,
-		DisplayID:      opts.DisplayID,
-		CaptureMethod:  captureMethod,
-		ElapsedMs:      time.Since(start).Milliseconds(),
+		JPEG:            proc.JPEG,
+		Width:           proc.Width,
+		Height:          proc.Height,
+		OrigWidth:       proc.OrigWidth,
+		OrigHeight:      proc.OrigHeight,
+		CropX:           proc.CropX,
+		CropY:           proc.CropY,
+		CropWidth:       proc.CropWidth,
+		CropHeight:      proc.CropHeight,
+		AnnotatedCount:  proc.AnnotatedCount,
+		TapMarked:       proc.TapMarked,
+		ProtectedScreen: protected.Protected,
+		ProtectedReason: protected.Reason,
+		UITreeText:      uiText,
+		DisplayID:       opts.DisplayID,
+		CaptureMethod:   captureMethod,
+		ElapsedMs:       time.Since(start).Milliseconds(),
 	}, nil
 }
 
+func vdisplayProtectedReason(blank bool) string {
+	if !blank {
+		return ""
+	}
+	return "raw captured frame is entirely black (possible secure/FLAG_SECURE window); ask the user to take over"
+}
+
 var criticalSystemPackages = map[string]bool{
-	"android":                  true,
-	"com.android.systemui":     true,
-	"com.android.phone":        true,
-	"com.android.settings":     true,
-	"com.miui.home":            true,
-	"com.miui.securitycenter":  true,
-	"com.xiaomi.xmsf":          true,
-	"com.android.launcher":     true,
-	"com.android.launcher3":    true,
-	"com.android.inputmethod":  true,
+	"android":                 true,
+	"com.android.systemui":    true,
+	"com.android.phone":       true,
+	"com.android.settings":    true,
+	"com.miui.home":           true,
+	"com.miui.securitycenter": true,
+	"com.xiaomi.xmsf":         true,
+	"com.android.launcher":    true,
+	"com.android.launcher3":   true,
+	"com.android.inputmethod": true,
 }
 
 func isCriticalSystemPackage(pkg string) bool {
@@ -425,6 +479,7 @@ func (b *ShellBackend) ListNotifications(ctx context.Context, limit int, include
 
 // WaitFor polls the fast in-memory UI tree on device until a target text appears, disappears,
 // foreground package matches, or UI content changes, eliminating repeated remote round trips.
+// opts.DisplayID selects the target display (0 = main screen, >0 = virtual display).
 func (b *ShellBackend) WaitFor(ctx context.Context, opts WaitOptions, isBlocked func() (bool, string)) (*WaitResult, error) {
 	wantText := strings.ToLower(strings.TrimSpace(opts.Text))
 	goneText := strings.ToLower(strings.TrimSpace(opts.GoneText))
@@ -448,6 +503,10 @@ func (b *ShellBackend) WaitFor(ctx context.Context, opts WaitOptions, isBlocked 
 
 	start := time.Now()
 	deadline := start.Add(time.Duration(timeoutMs) * time.Millisecond)
+	displayID := opts.DisplayID
+	if displayID < 0 {
+		displayID = 0
+	}
 	var baselineText string
 	var lastTree *UITreeResult
 	var lastPkg string
@@ -465,7 +524,7 @@ func (b *ShellBackend) WaitFor(ctx context.Context, opts WaitOptions, isBlocked 
 
 		polls++
 		pctx, pcancel := context.WithTimeout(ctx, 2*time.Second)
-		tree, err := b.UITree(pctx, UITreeOptions{})
+		tree, err := b.UITreeForDisplay(pctx, displayID, UITreeOptions{})
 		pcancel()
 
 		curText := ""
@@ -476,7 +535,7 @@ func (b *ShellBackend) WaitFor(ctx context.Context, opts WaitOptions, isBlocked 
 			curPkg = tree.Package
 		}
 		if curPkg == "" && wantPkg != "" {
-			if fg, ferr := b.ForegroundApp(ctx); ferr == nil {
+			if fg, ferr := b.ForegroundAppOnDisplay(ctx, displayID); ferr == nil {
 				curPkg = fg.Package
 			}
 		}

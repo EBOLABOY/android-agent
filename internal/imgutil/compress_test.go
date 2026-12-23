@@ -67,3 +67,63 @@ func TestCompressPNGFallbackLandscape(t *testing.T) {
 		t.Fatalf("expected 720x324, got %dx%d", res.Width, res.Height)
 	}
 }
+
+func makeRawScreencap(w, h int, r, g, b uint8) []byte {
+	raw := make([]byte, 16+w*h*4)
+	binary.LittleEndian.PutUint32(raw[0:4], uint32(w))
+	binary.LittleEndian.PutUint32(raw[4:8], uint32(h))
+	binary.LittleEndian.PutUint32(raw[8:12], 1) // RGBA_8888
+	binary.LittleEndian.PutUint32(raw[12:16], 1)
+	for off := 16; off+3 < len(raw); off += 4 {
+		raw[off], raw[off+1], raw[off+2], raw[off+3] = r, g, b, 255
+	}
+	return raw
+}
+
+// CompressRawScreencap now returns the pre-compression protected-screen decision
+// so ShellBackend does not need a second DecodeRawScreencap call.
+func TestCompressRawScreencapProtectedFields(t *testing.T) {
+	black, err := CompressRawScreencap(makeRawScreencap(64, 64, 0, 0, 0), 720, 78)
+	if err != nil {
+		t.Fatalf("CompressRawScreencap black failed: %v", err)
+	}
+	if !black.ProtectedScreen || black.ProtectedReason == "" {
+		t.Fatalf("expected protected screen on all-black raw frame, got protected=%v reason=%q", black.ProtectedScreen, black.ProtectedReason)
+	}
+	if _, err := jpeg.Decode(bytes.NewReader(black.JPEG)); err != nil {
+		t.Fatalf("protected raw frame still must produce a valid JPEG: %v", err)
+	}
+
+	visible, err := CompressRawScreencap(makeRawScreencap(64, 64, 20, 40, 80), 720, 78)
+	if err != nil {
+		t.Fatalf("CompressRawScreencap visible failed: %v", err)
+	}
+	if visible.ProtectedScreen || visible.ProtectedReason != "" {
+		t.Fatalf("visible frame wrongly marked protected: %+v", visible)
+	}
+
+	// Boundary: RGB sum 6 is still blank, sum 7 is not.
+	sum6, err := CompressRawScreencap(makeRawScreencap(8, 8, 2, 2, 2), 720, 78)
+	if err != nil || !sum6.ProtectedScreen {
+		t.Fatalf("RGB sum 6 should be protected: err=%v result=%+v", err, sum6)
+	}
+	sum7, err := CompressRawScreencap(makeRawScreencap(8, 8, 3, 2, 2), 720, 78)
+	if err != nil || sum7.ProtectedScreen {
+		t.Fatalf("RGB sum 7 should not be protected: err=%v result=%+v", err, sum7)
+	}
+}
+
+func TestCompressPNGProtectedFields(t *testing.T) {
+	src := image.NewNRGBA(image.Rect(0, 0, 32, 32))
+	var buf bytes.Buffer
+	if err := png.Encode(&buf, src); err != nil {
+		t.Fatalf("encode png: %v", err)
+	}
+	res, err := CompressPNG(buf.Bytes(), 720, 78)
+	if err != nil {
+		t.Fatalf("CompressPNG black failed: %v", err)
+	}
+	if !res.ProtectedScreen || res.ProtectedReason == "" {
+		t.Fatalf("expected protected screen on black PNG, got %+v", res)
+	}
+}

@@ -1,4 +1,4 @@
-# Android Control Scaffold (`v1.4.4`)
+# Android Control Scaffold (`v1.5.0`)
 
 Headless KernelSU remote-control scaffold for Android (tested on Xiaomi 13 / HyperOS / Android 16).
 
@@ -35,6 +35,19 @@ One KernelSU module (`/data/adb/modules/android_agent`) supervises two isolated 
 
 All endpoints require `Authorization: Bearer <token>` and enforce Host/Origin DNS-rebinding checks.
 
+### v1.5.0 interaction upgrades
+
+- **Coordinate default**: `coord_space` now defaults to `norm1000` (`0..1000` mapped to the target display's current logical width/height, including rotation and `display_id`). `image` and `physical` remain supported; pass `physical` explicitly for legacy physical coordinates.
+- **Post-action state**: `phone_tap`, `phone_swipe`, `phone_tap_and_type`, `phone_keyevent` and `phone_key` accept `return_state` (`none|diff|tree|screenshot`, default `diff`) and `settle_ms` (default 350ms). The next state arrives in the same response, avoiding an extra sensing round-trip.
+- **Tap marker**: `phone_screenshot` accepts `mark_last_tap` (default `true`) and draws a light-red crosshair at the latest tap location.
+- **Incremental ScreenDiff**: `phone_ui_tree` returns a full tree on the first frame, package/activity change, or when >50% of nodes changed; otherwise it emits only `+`/`~`/`-` lines. Pass `full=true` to force a full tree. Node IDs always reference the current tree.
+- **LoopGuard**: three identical/ineffective/failed calls in a row inject a corrective warning; six trip a loop-guard error.
+- **Protected screens**: screenshots returning an all-black 32×32 grid or a secure-window error surface `protected_screen: true` / `need_user_takeover: true` and ask the caller to stop.
+- **Profiles**: `agentd --profile=gui|full` (default `full`). `gui` exposes 12 high-frequency GUI/virtual-display/app tools and hides capture/CDP/clipboard/notification/low-level tools.
+- **Tool annotations**: every MCP tool carries `annotations.readOnlyHint`; read-only calls inside a JSON-RPC batch execute concurrently while state-changing calls are serialized. The stdio bridge supports concurrent requests and batch arrays with a 60s default HTTP timeout.
+- **Virtual displays**: in-memory JPEG capture (default quality 78, no `vd_frame.raw`), per-display UI trees/wait/annotation/`node_id` actions, reflective `InputManager` touch/key injection with `cmd input` fallback, appops audio muting + crash recovery, and overflow pull-back to the virtual display.
+- **Chinese input safety**: clipboard paste saves/restores the previous clipboard; `phone_tap_and_type` with `node_id` reads the node back after ~150ms and reports `verified: true/false`.
+
 - **Status & Guard**: `phone_status` (includes zero-fork sysfs battery/screen/rotation/Wi-Fi state + `virtual_display` status), `agent_pause`, `agent_resume`
 - **Offscreen VirtualDisplay (Zero-Disturbance Background Execution)**: `phone_vdisplay_create(preset="balanced"|"eco"|"hd")`, `phone_vdisplay_destroy` — creates a hidden `OWN_DISPLAY_GROUP + ALWAYS_UNLOCKED + DESTROY_CONTENT_ON_REMOVAL` VirtualDisplay backed by `ImageReader` (zero main-screen disruption even when physical screen is off/locked; auto-recreates cleanly when switching presets):
   - `balanced` (**default**): `720×1600 @ 300dpi` (`384×853 dp`, 1:1 with `screenshot_width=720`, -56% RGBA RAM, ~42ms on-device capture, ~59 KB JPEG)
@@ -57,11 +70,11 @@ Minimal HTTP health/guard endpoints: `GET /health`, `GET /api/v1/status`, `POST 
 ```
 
 This runs:
-1. Smali assembly of `cliphelper.jar` (`AgentClip` + `AgentKernel`)
+1. Single-`classes.dex` assembly of `cliphelper.jar` (`AgentClip` + `AgentKernel` + `VDisplayHelper`; no `classes2.dex`)
 2. Full host unit & race tests (`go test -v -race ./...`, including `agentd` MCP/backend/guard/CDP and `ksu-sshd` auth/CIDR/loopback-forward tests)
 3. Static `linux/arm64` cross-compilation of `ksu-module/bin/agentd` and `ksu-module/bin/ksu-sshd`
 4. ELF static linkage verification
-5. Flashable KernelSU module packaging (`dist/android-scaffold-v1.4.4.zip`)
+5. Flashable KernelSU module packaging (`dist/android-scaffold-v1.5.0.zip`)
 
 ---
 
@@ -97,4 +110,3 @@ A lightweight (`~17 KB`) pure-Java LSPosed module built with `javac` + Google `D
   tweakctl trace <pkg> --tail 80        # Inspect method trace output
   tweakctl clear <pkg>                  # Clean rules and trace logs
   ```
-

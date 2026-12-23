@@ -59,12 +59,12 @@ type NetCaptureResult struct {
 }
 
 var deniedNetCapPackages = map[string]bool{
-	"com.android.bankabc":             true,
-	"com.tencent.tmgp.sgame":          true,
-	"com.eg.android.AlipayGphone":     true,
-	"com.unionpay":                    true,
-	"com.chinamworld.main":            true,
-	"com.icbc":                        true,
+	"com.android.bankabc":                true,
+	"com.tencent.tmgp.sgame":             true,
+	"com.eg.android.AlipayGphone":        true,
+	"com.unionpay":                       true,
+	"com.chinamworld.main":               true,
+	"com.icbc":                           true,
 	"com.cmbchina.ccd.pluto.cmbActivity": true,
 }
 

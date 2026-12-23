@@ -1,18 +1,33 @@
 #!/usr/bin/env python3
 """
 Zero-dependency local stdio-to-HTTP MCP bridge for Xiaomi 13 android-scaffold.
+
 - Keeps bearer_token out of AI client config files (reads ~/.config/android-scaffold/token).
 - Forwards JSON-RPC messages over http://127.0.0.1:8765/mcp (via phone-agent-tunnel.service).
-- Caches initialize/tools/list responses so AI clients still discover all 28 tools even if
-  the phone's anti-risk Guard has temporarily paused 127.0.0.1:8765 during CLI startup.
+- v4.1: reads stdin continuously and dispatches every JSONL line to a ThreadPoolExecutor
+  (PHONE_MCP_MAX_WORKERS, default 8), so slow tools/call requests do not block later ones.
+  JSON-RPC batch arrays are forwarded as one array payload; the server's array response is
+  emitted as a single JSON line.
+- Stdout writes are serialized with a lock, so concurrent responses never interleave.
+- Mcp-Session-Id is shared thread-safely; an HTTP 404 for a request that carried a session
+  clears the session and retries that payload once.  A session id returned by any response
+  (single or batch) is picked up for subsequent requests.
+- Caches initialize/tools/list responses on disk so AI clients still discover all 28 tools
+  even if the phone's anti-risk Guard has temporarily paused 127.0.0.1:8765 during CLI
+  startup.  Offline fallback is applied per item for batch arrays.
+- HTTP timeout defaults to 60 seconds, override with PHONE_MCP_TIMEOUT (seconds).
 """
+
+from __future__ import annotations
 
 import json
 import os
 import subprocess
 import sys
+import threading
 import urllib.error
 import urllib.request
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 ENDPOINT = os.environ.get("PHONE_MCP_URL", "http://127.0.0.1:8765/mcp")
@@ -20,12 +35,44 @@ CONF_DIR = Path.home() / ".config" / "android-scaffold"
 TOKEN_FILE = CONF_DIR / "token"
 CACHE_FILE = CONF_DIR / "discovery_cache.json"
 
+DEFAULT_TIMEOUT = 60.0
+DEFAULT_MAX_WORKERS = 8
+
+
+def _env_positive_float(name: str, default: float) -> float:
+    raw = os.environ.get(name, "").strip()
+    if not raw:
+        return default
+    try:
+        value = float(raw)
+    except ValueError:
+        return default
+    return value if value > 0 else default
+
+
+def _env_positive_int(name: str, default: int) -> int:
+    raw = os.environ.get(name, "").strip()
+    if not raw:
+        return default
+    try:
+        value = int(raw)
+    except ValueError:
+        return default
+    return value if value > 0 else default
+
+
+TIMEOUT = _env_positive_float("PHONE_MCP_TIMEOUT", DEFAULT_TIMEOUT)
+MAX_WORKERS = _env_positive_int("PHONE_MCP_MAX_WORKERS", DEFAULT_MAX_WORKERS)
+
 FALLBACK_INSTRUCTIONS = (
     "Headless Android remote-control scaffold (28 low-level primitives, zero on-device AI). "
     "Check phone_status first; if guard.state != 'active', stop immediately. "
     "Prefer cdp_* for Edge/WebView, phone_ui_tree + phone_tap_node for native UI, "
     "phone_screenshot(annotate=true) when visual layout is needed, and phone_wait_for after actions."
 )
+
+# One lock per process is enough: all worker threads share the same stdout pipe.
+STDOUT_LOCK = threading.Lock()
 
 
 def load_token() -> str:
@@ -58,22 +105,40 @@ def load_token() -> str:
 def load_cache() -> dict:
     try:
         if CACHE_FILE.is_file():
-            return json.loads(CACHE_FILE.read_text(encoding="utf-8"))
+            data = json.loads(CACHE_FILE.read_text(encoding="utf-8"))
+            if isinstance(data, dict):
+                return data
     except Exception:
         pass
     return {}
 
 
 def save_cache(data: dict) -> None:
+    tmp_path = None
     try:
         CONF_DIR.mkdir(parents=True, exist_ok=True, mode=0o700)
-        CACHE_FILE.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
-        os.chmod(CACHE_FILE, 0o600)
+        tmp_path = CACHE_FILE.with_name(
+            f".{CACHE_FILE.name}.{os.getpid()}.{threading.get_ident()}.tmp"
+        )
+        tmp_path.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
+        os.chmod(tmp_path, 0o600)
+        # Atomic replace keeps a concurrent reader / next bridge startup from seeing
+        # a half-written cache file.
+        os.replace(tmp_path, CACHE_FILE)
     except Exception:
-        pass
+        if tmp_path is not None:
+            try:
+                tmp_path.unlink()
+            except Exception:
+                pass
 
 
-def post_http(payload: dict, token: str, session_id: str | None) -> tuple[dict | None, str | None]:
+def post_http(payload, token: str, session_id: str | None):
+    """POST one JSON-RPC message (object or batch array) to the MCP endpoint.
+
+    Returns (parsed_response_or_None, session_id).  A 202 / empty body yields
+    (None, session_id), which is the normal reply to notifications.
+    """
     headers = {
         "Content-Type": "application/json",
         "Authorization": f"Bearer {token}",
@@ -86,8 +151,12 @@ def post_http(payload: dict, token: str, session_id: str | None) -> tuple[dict |
         headers=headers,
         method="POST",
     )
-    with urllib.request.urlopen(req, timeout=25) as resp:
-        new_sid = resp.headers.get("Mcp-Session-Id") or resp.headers.get("mcp-session-id") or session_id
+    with urllib.request.urlopen(req, timeout=TIMEOUT) as resp:
+        new_sid = (
+            resp.headers.get("Mcp-Session-Id")
+            or resp.headers.get("mcp-session-id")
+            or session_id
+        )
         if resp.status == 202:
             return None, new_sid
         body = resp.read().decode("utf-8").strip()
@@ -96,96 +165,372 @@ def post_http(payload: dict, token: str, session_id: str | None) -> tuple[dict |
         return json.loads(body), new_sid
 
 
-def emit(obj: dict) -> None:
-    sys.stdout.write(json.dumps(obj, ensure_ascii=False) + "\n")
-    sys.stdout.flush()
-
-
-def main() -> None:
-    token = load_token()
-    session_id: str | None = None
-    cache = load_cache()
-
-    for raw_line in sys.stdin:
-        line = raw_line.strip()
-        if not line:
-            continue
+def emit(obj) -> None:
+    """Write one complete JSON line atomically with respect to other bridge threads."""
+    line = json.dumps(obj, ensure_ascii=True) + "\n"
+    with STDOUT_LOCK:
         try:
-            msg = json.loads(line)
-        except json.JSONDecodeError:
-            continue
+            sys.stdout.write(line)
+            sys.stdout.flush()
+        except (OSError, ValueError):
+            # Client went away (broken pipe / closed stdout).  Nothing useful to do.
+            pass
 
-        method = msg.get("method", "")
-        msg_id = msg.get("id")
-        is_notification = "id" not in msg or msg_id is None
 
-        if not token:
-            token = load_token()
+class TokenStore:
+    """Lazy, thread-safe token lookup; ssh fallback runs at most once at a time."""
 
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._token = ""
+
+    def get(self) -> str:
+        token = self._token
+        if token:
+            return token
+        with self._lock:
+            if not self._token:
+                self._token = load_token()
+            return self._token
+
+
+class SessionState:
+    """Thread-safe holder for the shared Mcp-Session-Id."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._session_id: str | None = None
+
+    def get(self) -> str | None:
+        with self._lock:
+            return self._session_id
+
+    def update(self, session_id: str | None) -> None:
+        if not session_id:
+            return
+        with self._lock:
+            self._session_id = session_id
+
+    def invalidate(self, expected: str) -> bool:
+        """Clear the session only if it is still the stale id we observed.
+
+        Another in-flight request may already have received a fresh id after the
+        same server restart; in that case we must not wipe its newer value.
+        """
+        with self._lock:
+            if self._session_id == expected:
+                self._session_id = None
+                return True
+            return False
+
+
+class DiscoveryCache:
+    """In-memory discovery cache mirrored to disk under a lock."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._data = load_cache()
+
+    def get(self, key: str):
+        with self._lock:
+            return self._data.get(key)
+
+    def update_many(self, updates: dict) -> None:
+        if not updates:
+            return
+        with self._lock:
+            self._data.update(updates)
+            save_cache(self._data)
+
+
+class BridgeContext:
+    def __init__(self) -> None:
+        self.tokens = TokenStore()
+        self.session = SessionState()
+        self.cache = DiscoveryCache()
+
+
+def _transport_error(exc: BaseException) -> str:
+    return (
+        "phone scaffold unreachable (may be paused by game/bank guard or tunnel reconnecting): "
+        f"{exc}"
+    )
+
+
+def send_request(payload, ctx: BridgeContext):
+    """Forward payload to the MCP server.
+
+    Returns (response, None) on success, or (None, error_message) if the HTTP
+    transport failed.  HTTP 404 with an existing session clears that session and
+    retries the same payload exactly once.
+    """
+    token = ctx.tokens.get()
+    sid = ctx.session.get()
+    try:
+        resp, new_sid = post_http(payload, token, sid)
+    except urllib.error.HTTPError as exc:
+        code = exc.code
         try:
-            resp, session_id = post_http(msg, token, session_id)
-            if resp is not None:
-                # Refresh discovery cache whenever live phone responds
-                if method == "initialize" and isinstance(resp.get("result"), dict):
-                    cache["initialize"] = resp["result"]
-                    save_cache(cache)
-                elif method == "tools/list" and isinstance(resp.get("result"), dict):
-                    cache["tools_list"] = resp["result"]
-                    save_cache(cache)
-                if not is_notification:
-                    emit(resp)
-            continue
-        except urllib.error.HTTPError as e:
-            if e.code == 404 and session_id:
-                # Session expired after daemon restart; clear and retry once
-                session_id = None
-                try:
-                    resp, session_id = post_http(msg, token, None)
-                    if resp is not None and not is_notification:
-                        emit(resp)
-                    continue
-                except Exception as retry_err:
-                    err_msg = f"phone scaffold HTTP error after retry: {retry_err}"
-            else:
-                err_msg = f"phone scaffold HTTP {e.code}"
-        except Exception as e:
-            err_msg = f"phone scaffold unreachable (may be paused by game/bank guard or tunnel reconnecting): {e}"
+            exc.close()
+        except Exception:
+            pass
+        if code == 404 and sid:
+            # Session expired after daemon restart; clear and retry once.  If a
+            # concurrent request already established a newer session, use it.
+            ctx.session.invalidate(sid)
+            retry_sid = ctx.session.get()
+            try:
+                resp, new_sid = post_http(payload, token, retry_sid)
+            except Exception as retry_exc:
+                if isinstance(retry_exc, urllib.error.HTTPError):
+                    try:
+                        retry_exc.close()
+                    except Exception:
+                        pass
+                return None, f"phone scaffold HTTP error after retry: {retry_exc}"
+            ctx.session.update(new_sid)
+            return resp, None
+        return None, f"phone scaffold HTTP {code}"
+    except Exception as exc:
+        return None, _transport_error(exc)
+    ctx.session.update(new_sid)
+    return resp, None
 
-        if is_notification:
-            continue
 
-        # Graceful offline/guard fallback for MCP handshake & discovery only
+def _is_notification(msg: dict) -> bool:
+    return "id" not in msg or msg.get("id") is None
+
+
+def _id_key(value):
+    """Hashable lookup key for JSON-RPC ids (tolerates int/float echo differences)."""
+    if isinstance(value, bool) or value is None:
+        return (type(value).__name__, value)
+    if isinstance(value, (int, float)):
+        return ("number", value)
+    if isinstance(value, str):
+        return ("string", value)
+    try:
+        hash(value)
+    except TypeError:
+        return None
+    return (type(value).__name__, value)
+
+
+def _cache_update_for_response(method: str, resp) -> dict:
+    """Return cache entries to persist when a live response carries discovery data."""
+    if isinstance(resp, dict) and isinstance(resp.get("result"), dict):
         if method == "initialize":
-            cached_init = cache.get("initialize") or {
-                "protocolVersion": (msg.get("params") or {}).get("protocolVersion", "2025-03-26"),
+            return {"initialize": resp["result"]}
+        if method == "tools/list":
+            return {"tools_list": resp["result"]}
+    return {}
+
+
+def _cache_updates_for_batch(items: list, resp) -> dict:
+    """Match batch responses to requests by id (responses may be in any order)."""
+    requests_by_id = {}
+    for item in items:
+        if not isinstance(item, dict):
+            continue
+        rid = item.get("id")
+        if rid is None:
+            continue
+        key = _id_key(rid)
+        if key is not None:
+            requests_by_id[key] = item
+    responses = resp if isinstance(resp, list) else [resp]
+    updates = {}
+    for response in responses:
+        if not isinstance(response, dict):
+            continue
+        key = _id_key(response.get("id"))
+        if key is None:
+            continue
+        request = requests_by_id.get(key)
+        if request is None:
+            continue
+        method = request.get("method", "")
+        if not isinstance(method, str):
+            method = ""
+        updates.update(_cache_update_for_response(method, response))
+    return updates
+
+
+def make_fallback(msg: dict, err_msg: str, cache: DiscoveryCache):
+    """Build the graceful offline response for one JSON-RPC request.
+
+    Mirrors the v1 synchronous bridge: initialize/tools/list come from the disk
+    cache (with a synthetic initialize result when no cache exists), ping returns
+    {}, tools/call reports the transport error as an MCP isError result, and all
+    other methods get a JSON-RPC -32000 error.  Notifications return None.
+    """
+    if _is_notification(msg):
+        return None
+    method = msg.get("method", "")
+    if not isinstance(method, str):
+        method = ""
+    msg_id = msg.get("id")
+
+    if method == "initialize":
+        cached_init = cache.get("initialize")
+        if not (isinstance(cached_init, dict) and cached_init):
+            params = msg.get("params")
+            protocol_version = "2025-03-26"
+            if isinstance(params, dict):
+                protocol_version = params.get("protocolVersion", protocol_version)
+            cached_init = {
+                "protocolVersion": protocol_version,
                 "capabilities": {"tools": {"listChanged": False}},
                 "serverInfo": {"name": "android-scaffold", "version": "1.2.1"},
                 "instructions": FALLBACK_INSTRUCTIONS,
             }
-            emit({"jsonrpc": "2.0", "id": msg_id, "result": cached_init})
-            continue
-        if method == "ping":
-            emit({"jsonrpc": "2.0", "id": msg_id, "result": {}})
-            continue
-        if method == "tools/list" and isinstance(cache.get("tools_list"), dict):
-            emit({"jsonrpc": "2.0", "id": msg_id, "result": cache["tools_list"]})
-            continue
-        if method == "tools/call":
-            emit({
-                "jsonrpc": "2.0",
-                "id": msg_id,
-                "result": {
-                    "content": [{"type": "text", "text": err_msg}],
-                    "isError": True,
-                },
-            })
-            continue
+        return {"jsonrpc": "2.0", "id": msg_id, "result": cached_init}
 
-        emit({
+    if method == "ping":
+        return {"jsonrpc": "2.0", "id": msg_id, "result": {}}
+
+    if method == "tools/list":
+        cached_tools = cache.get("tools_list")
+        if isinstance(cached_tools, dict):
+            return {"jsonrpc": "2.0", "id": msg_id, "result": cached_tools}
+
+    if method == "tools/call":
+        return {
             "jsonrpc": "2.0",
             "id": msg_id,
-            "error": {"code": -32000, "message": err_msg},
-        })
+            "result": {
+                "content": [{"type": "text", "text": err_msg}],
+                "isError": True,
+            },
+        }
+
+    return {
+        "jsonrpc": "2.0",
+        "id": msg_id,
+        "error": {"code": -32000, "message": err_msg},
+    }
+
+
+def fallback_for_batch(items: list, err_msg: str, cache: DiscoveryCache):
+    """Per-item offline fallback for a batch array; notifications are omitted."""
+    responses = []
+    for item in items:
+        if not isinstance(item, dict):
+            responses.append(
+                {
+                    "jsonrpc": "2.0",
+                    "id": None,
+                    "error": {"code": -32600, "message": "Invalid Request"},
+                }
+            )
+            continue
+        fallback = make_fallback(item, err_msg, cache)
+        if fallback is not None:
+            responses.append(fallback)
+    return responses or None
+
+
+def process_single(msg: dict, ctx: BridgeContext):
+    method = msg.get("method", "")
+    if not isinstance(method, str):
+        method = ""
+    notification = _is_notification(msg)
+    resp, err_msg = send_request(msg, ctx)
+    if err_msg is None:
+        if resp is None:
+            return None
+        ctx.cache.update_many(_cache_update_for_response(method, resp))
+        return None if notification else resp
+    if notification:
+        return None
+    return make_fallback(msg, err_msg, ctx.cache)
+
+
+def process_batch(items: list, ctx: BridgeContext):
+    if not items:
+        return None
+    resp, err_msg = send_request(items, ctx)
+    if err_msg is None:
+        if resp is None:
+            return None
+        ctx.cache.update_many(_cache_updates_for_batch(items, resp))
+        # A notification-only batch must not produce stdout, even if a server
+        # answers it with an empty array instead of 202/no body.
+        if not any(isinstance(item, dict) and not _is_notification(item) for item in items):
+            return None
+        return resp
+    return fallback_for_batch(items, err_msg, ctx.cache)
+
+
+def process_line(msg, ctx: BridgeContext):
+    """Return the JSON-serializable outgoing payload for one parsed input line."""
+    if isinstance(msg, list):
+        return process_batch(msg, ctx)
+    if isinstance(msg, dict):
+        return process_single(msg, ctx)
+    return None
+
+
+def handle_line(msg, ctx: BridgeContext) -> None:
+    """Executor task: process one line and emit at most one JSON line."""
+    try:
+        outgoing = process_line(msg, ctx)
+    except Exception as exc:
+        # Last-resort guard: one malformed/unexpected line must not kill a worker
+        # silently.  Keep the same per-item fallback shape as a transport failure.
+        err_msg = f"xiaomi13 mcp bridge internal error: {exc}"
+        try:
+            if isinstance(msg, list):
+                outgoing = fallback_for_batch(msg, err_msg, ctx.cache)
+            elif isinstance(msg, dict) and not _is_notification(msg):
+                outgoing = make_fallback(msg, err_msg, ctx.cache)
+            else:
+                outgoing = None
+        except Exception:
+            outgoing = None
+    if outgoing is not None:
+        emit(outgoing)
+
+
+def _configure_stdin() -> None:
+    # MCP stdio is UTF-8; make sure a Windows narrow locale (e.g. cp936) cannot
+    # corrupt tool arguments containing non-ASCII text.  stdout is emitted as pure
+    # ASCII (json.dumps ensure_ascii=True), so it survives any client encoding.
+    try:
+        sys.stdin.reconfigure(encoding="utf-8", errors="replace")
+    except Exception:
+        pass
+
+
+def main() -> None:
+    _configure_stdin()
+    ctx = BridgeContext()
+    # Keep the old bridge's startup behavior: resolve the token before reading.
+    ctx.tokens.get()
+
+    executor = ThreadPoolExecutor(
+        max_workers=MAX_WORKERS, thread_name_prefix="xiaomi13-mcp"
+    )
+    try:
+        for raw_line in sys.stdin:
+            line = raw_line.strip()
+            if not line:
+                continue
+            try:
+                msg = json.loads(line)
+            except (json.JSONDecodeError, ValueError):
+                continue
+            # A JSON-RPC message is an object, or a non-empty batch array.  Anything
+            # else is ignored just like malformed JSON in the old bridge.
+            if not isinstance(msg, dict) and not (isinstance(msg, list) and msg):
+                continue
+            executor.submit(handle_line, msg, ctx)
+    except KeyboardInterrupt:
+        pass
+    finally:
+        # EOF: let every queued/in-flight request finish and emit its response
+        # before the process exits.
+        executor.shutdown(wait=True)
 
 
 if __name__ == "__main__":
