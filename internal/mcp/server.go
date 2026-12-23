@@ -851,10 +851,16 @@ func (s *Server) callTool(ctx context.Context, name string, args map[string]any)
 		// In particular, never fetch a tree here: that would both add an RPC and
 		// (previously) consume the next ScreenDiff baseline.
 		if returnStateFromArgs(args) != "none" {
-			afterHash = s.getScreenHash(displayID)
-			if afterHash == "" || afterHash == beforeHash {
-				if fresh := s.refreshScreenHash(ctx, displayID); fresh != "" {
-					afterHash = fresh
+			if actionResultStateDegraded(result) {
+				// finishAction already attempted the only tree read and reported
+				// state_degraded; a second read here would just repeat the failure.
+				afterHash = ""
+			} else {
+				afterHash = s.getScreenHash(displayID)
+				if afterHash == "" || afterHash == beforeHash {
+					if fresh := s.refreshScreenHash(ctx, displayID); fresh != "" {
+						afterHash = fresh
+					}
 				}
 			}
 		}

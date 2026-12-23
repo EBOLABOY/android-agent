@@ -274,15 +274,8 @@
     :got_focus_active
     if-eqz v10, :save_primary
 
-    # Preferred focused/active application window found; keep the first one.
-    if-nez v9, :store_preferred
-    :try_rec_pref_extra
-    invoke-virtual {v5}, Landroid/view/accessibility/AccessibilityNodeInfo;->recycle()V
-    :try_end_rec_pref_extra
-    .catch Ljava/lang/Throwable; {:try_rec_pref_extra .. :try_end_rec_pref_extra} :win_recycle
-    goto :win_recycle
-
-    :store_preferred
+    # Preferred focused/active application window found; the loop already skips
+    # remaining windows when v9 is set, so store the first one directly.
     move-object v9, v5
     goto :win_recycle
 
@@ -339,26 +332,18 @@
     :ret_preferred
     # Free fallback roots that were collected before the focused/active root won.
     if-eqz v7, :after_free_fb7
-    :after_free_fb7
-    if-eqz v1, :after_free_fb1
-    :after_free_fb1
-    return-object v9
-
-    :free_fb7
     :try_free_fb7
     invoke-virtual {v7}, Landroid/view/accessibility/AccessibilityNodeInfo;->recycle()V
     :try_end_free_fb7
     .catch Ljava/lang/Throwable; {:try_free_fb7 .. :try_end_free_fb7} :after_free_fb7
-    const/4 v7, 0x0
-    goto :after_free_fb7
-
-    :free_fb1
+    :after_free_fb7
+    if-eqz v1, :after_free_fb1
     :try_free_fb1
     invoke-virtual {v1}, Landroid/view/accessibility/AccessibilityNodeInfo;->recycle()V
     :try_end_free_fb1
     .catch Ljava/lang/Throwable; {:try_free_fb1 .. :try_end_free_fb1} :after_free_fb1
-    const/4 v1, 0x0
-    goto :after_free_fb1
+    :after_free_fb1
+    return-object v9
 
     :ret_null
     const/4 v0, 0x0

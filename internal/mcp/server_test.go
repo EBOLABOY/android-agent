@@ -1362,6 +1362,39 @@ func TestReturnStateNoneDoesNotRefreshOrConsumeDiffBaseline(t *testing.T) {
 	}
 }
 
+// When finishAction already reported state_degraded (tree read failed/empty),
+// callTool must not issue another refreshScreenHash tree read.
+func TestDegradedActionStateDoesNotRetryUITree(t *testing.T) {
+	srv, be, _, ts := newTestServer(t)
+	tok := "test-secret-token-123456"
+	if env, body := callToolInTest(t, ts, tok, 1, "phone_ui_tree", map[string]any{"full": true}); env.Result.IsError {
+		t.Fatalf("baseline ui_tree failed: %s", body)
+	}
+	be.mu.Lock()
+	callsBefore := be.uiTreeCalls
+	be.uiTreeErr = fmt.Errorf("tree unavailable for test")
+	be.mu.Unlock()
+
+	env, body := callToolInTest(t, ts, tok, 2, "phone_tap", map[string]any{
+		"x": 500, "y": 500, "return_state": "diff", "settle_ms": 0,
+	})
+	if env.Result.IsError {
+		t.Fatalf("tap with degraded state should still succeed: %s", body)
+	}
+	if !strings.Contains(string(body), "state_degraded") {
+		t.Fatalf("expected state_degraded=true metadata, got: %s", body)
+	}
+	be.mu.Lock()
+	callsAfter := be.uiTreeCalls
+	be.mu.Unlock()
+	if callsAfter-callsBefore != 1 {
+		t.Fatalf("expected exactly one tree read (finishAction), got %d", callsAfter-callsBefore)
+	}
+	if got := srv.getScreenHash(0); got != "" {
+		t.Fatalf("degraded state should clear stale screen hash, got %q", got)
+	}
+}
+
 // In a virtual-display screenshot state with no UI tree, LoopGuard must use the
 // JPEG bytes' SHA-256 so identical frames can be recognized as noEffect.
 func TestScreenshotStateUsesJPEGHashWhenNoUITree(t *testing.T) {

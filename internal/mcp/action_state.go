@@ -386,6 +386,45 @@ func appendTextBlock(result map[string]any, text string) map[string]any {
 	return result
 }
 
+func actionResultContentBlocks(result map[string]any) []map[string]any {
+	if result == nil {
+		return nil
+	}
+	switch c := result["content"].(type) {
+	case []map[string]any:
+		return c
+	case []any:
+		blocks := make([]map[string]any, 0, len(c))
+		for _, item := range c {
+			if m, ok := item.(map[string]any); ok {
+				blocks = append(blocks, m)
+			}
+		}
+		return blocks
+	default:
+		return nil
+	}
+}
+
+// actionResultStateDegraded reports whether finishAction attached a metadata
+// block saying the post-action UI tree was unavailable/empty. callTool must not
+// fetch the tree a second time for LoopGuard in that case.
+func actionResultStateDegraded(result map[string]any) bool {
+	for _, block := range actionResultContentBlocks(result) {
+		if block["type"] != "text" {
+			continue
+		}
+		text, _ := block["text"].(string)
+		var meta map[string]any
+		if json.Unmarshal([]byte(text), &meta) != nil {
+			continue
+		}
+		degraded, _ := meta["state_degraded"].(bool)
+		return degraded
+	}
+	return false
+}
+
 func appendPostActionStateWarning(result map[string]any, warning string) map[string]any {
 	if warning == "" {
 		return result
