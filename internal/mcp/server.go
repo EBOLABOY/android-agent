@@ -876,6 +876,21 @@ func (s *Server) callTool(ctx context.Context, name string, args map[string]any)
 	return result
 }
 
+// addVirtualInputMeta exposes how a display_id>0 action was injected. A
+// VDisplayHelper success sets "vdisplay-helper" and is reported as injected:true;
+// a fallback via `/system/bin/cmd input -d` is reported as injected:false.
+func (s *Server) addVirtualInputMeta(displayID int, meta map[string]any) {
+	if displayID <= 0 || s.backend == nil || meta == nil {
+		return
+	}
+	method := s.backend.TouchStatus().LastMethod
+	if method == "" {
+		return
+	}
+	meta["input_method"] = method
+	meta["injected"] = strings.HasPrefix(method, "vdisplay-helper")
+}
+
 func (s *Server) callToolInner(ctx context.Context, name string, args map[string]any) map[string]any {
 	if args == nil {
 		args = map[string]any{}
@@ -986,7 +1001,9 @@ func (s *Server) callToolInner(ctx context.Context, name string, args map[string
 			return textErrorResult(err.Error())
 		}
 		s.recordLastTap(displayID, px, py)
-		return textJSONResult(map[string]any{"ok": true, "display_id": displayID, "x": px, "y": py}, false)
+		meta := map[string]any{"ok": true, "display_id": displayID, "x": px, "y": py}
+		s.addVirtualInputMeta(displayID, meta)
+		return textJSONResult(meta, false)
 
 	case "phone_wait_for":
 		displayID := getInt(args, "display_id", 0)
@@ -1032,6 +1049,7 @@ func (s *Server) callToolInner(ctx context.Context, name string, args map[string
 		}
 		s.recordLastTap(displayID, px, py)
 		meta := map[string]any{"ok": true, "display_id": displayID, "x": px, "y": py}
+		s.addVirtualInputMeta(displayID, meta)
 		return s.finishAction(ctx, displayID, meta, returnStateFromArgs(args), settleMsFromArgs(args))
 
 	case "phone_ui_tree":
@@ -1106,7 +1124,7 @@ func (s *Server) callToolInner(ctx context.Context, name string, args map[string
 			return textErrorResult(err.Error())
 		}
 		s.recordLastTap(displayID, x, y)
-		return textJSONResult(map[string]any{
+		meta := map[string]any{
 			"ok":         true,
 			"display_id": displayID,
 			"id":         id,
@@ -1114,7 +1132,9 @@ func (s *Server) callToolInner(ctx context.Context, name string, args map[string
 			"type":       node.Type,
 			"x":          x,
 			"y":          y,
-		}, false)
+		}
+		s.addVirtualInputMeta(displayID, meta)
+		return textJSONResult(meta, false)
 
 	case "phone_scroll_node":
 		id := getInt(args, "id", 0)
@@ -1168,7 +1188,9 @@ func (s *Server) callToolInner(ctx context.Context, name string, args map[string
 			return textErrorResult(err.Error())
 		}
 		s.recordLastTap(displayID, px, py)
-		return textJSONResult(map[string]any{"ok": true, "display_id": displayID, "x": px, "y": py, "duration_ms": dur}, false)
+		meta := map[string]any{"ok": true, "display_id": displayID, "x": px, "y": py, "duration_ms": dur}
+		s.addVirtualInputMeta(displayID, meta)
+		return textJSONResult(meta, false)
 
 	case "phone_swipe":
 		x1, ok1 := getIntStrict(args, "x1")
@@ -1194,6 +1216,7 @@ func (s *Server) callToolInner(ctx context.Context, name string, args map[string
 			return textErrorResult(err.Error())
 		}
 		meta := map[string]any{"ok": true, "display_id": displayID, "x1": px1, "y1": py1, "x2": px2, "y2": py2, "duration_ms": dur}
+		s.addVirtualInputMeta(displayID, meta)
 		return s.finishAction(ctx, displayID, meta, returnStateFromArgs(args), settleMsFromArgs(args))
 
 	case "phone_keyevent", "phone_key":
@@ -1203,6 +1226,7 @@ func (s *Server) callToolInner(ctx context.Context, name string, args map[string
 			return textErrorResult(err.Error())
 		}
 		meta := map[string]any{"ok": true, "display_id": displayID, "keycode": key}
+		s.addVirtualInputMeta(displayID, meta)
 		return s.finishAction(ctx, displayID, meta, returnStateFromArgs(args), settleMsFromArgs(args))
 
 	case "phone_input_text":
@@ -1426,6 +1450,7 @@ func (s *Server) callToolInner(ctx context.Context, name string, args map[string
 			meta["verified_note"] = "no target node_id; text readback verification skipped"
 		}
 		meta["verified"] = verified
+		s.addVirtualInputMeta(displayID, meta)
 		return s.finishAction(ctx, displayID, meta, returnStateFromArgs(args), settleMsFromArgs(args))
 
 	case "post_notification":

@@ -42,6 +42,7 @@ type vdisplayResponse struct {
 	Quality    int    `json:"quality,omitempty"`
 	JPEGBase64 string `json:"jpeg_b64,omitempty"`
 	Blank      bool   `json:"blank,omitempty"`
+	Injected   bool   `json:"injected,omitempty"`
 }
 
 // vdisplayCapture is one decoded VDisplayHelper capture plus the helper-side
@@ -308,6 +309,9 @@ func (m *vdisplayManager) input(ctx context.Context, displayID int, fields map[s
 		}
 		return errors.New("VDisplayHelper input returned ok=false")
 	}
+	if !resp.Injected {
+		return errors.New("VDisplayHelper input returned ok=true but injected=false")
+	}
 	return nil
 }
 
@@ -450,6 +454,7 @@ func (b *ShellBackend) TapOnDisplay(ctx context.Context, displayID, x, y int) er
 	var helperErr error
 	if b.vdisp != nil {
 		if err := b.vdisp.Tap(cctx, displayID, x, y); err == nil {
+			b.setLastTouchMethod("vdisplay-helper")
 			return nil
 		} else {
 			helperErr = err
@@ -462,6 +467,7 @@ func (b *ShellBackend) TapOnDisplay(ctx context.Context, displayID, x, y int) er
 		}
 		return fmt.Errorf("input -d %d tap failed: %w (%s)", displayID, err, strings.TrimSpace(string(out)))
 	}
+	b.setLastTouchMethod("cmd-input-fallback")
 	return nil
 }
 
@@ -508,6 +514,7 @@ func (b *ShellBackend) SwipeOnDisplay(ctx context.Context, displayID, x1, y1, x2
 	var helperErr error
 	if b.vdisp != nil {
 		if err := b.vdisp.Swipe(cctx, displayID, x1, y1, x2, y2, durationMs); err == nil {
+			b.setLastTouchMethod("vdisplay-helper")
 			return nil
 		} else {
 			helperErr = err
@@ -524,6 +531,7 @@ func (b *ShellBackend) SwipeOnDisplay(ctx context.Context, displayID, x1, y1, x2
 		}
 		return fmt.Errorf("input -d %d swipe failed: %w (%s)", displayID, err, strings.TrimSpace(string(out)))
 	}
+	b.setLastTouchMethod("cmd-input-fallback")
 	return nil
 }
 
@@ -555,6 +563,7 @@ func (b *ShellBackend) KeyEventOnDisplay(ctx context.Context, displayID int, key
 	// go straight to the `cmd input -d` fallback.
 	if b.vdisp != nil && strings.HasPrefix(key, "KEYCODE_") && safeKeycodeRe.MatchString(key) {
 		if err := b.vdisp.Key(cctx, displayID, key); err == nil {
+			b.setLastTouchMethod("vdisplay-helper")
 			return nil
 		} else {
 			helperErr = err
@@ -567,6 +576,7 @@ func (b *ShellBackend) KeyEventOnDisplay(ctx context.Context, displayID int, key
 		}
 		return fmt.Errorf("input -d %d keyevent %s failed: %w (%s)", displayID, key, err, strings.TrimSpace(string(out)))
 	}
+	b.setLastTouchMethod("cmd-input-fallback")
 	return nil
 }
 

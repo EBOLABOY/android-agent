@@ -145,7 +145,7 @@ done
 
 func TestVDisplayManagerCreateCaptureDestroy(t *testing.T) {
 	jpegBytes := makeTestJPEG(t)
-	mgr, readLog := newVDisplayFakeHelper(t, makeTestCaptureJSON(t, jpegBytes, 78), `{"ok":true}`)
+	mgr, readLog := newVDisplayFakeHelper(t, makeTestCaptureJSON(t, jpegBytes, 78), `{"ok":true,"injected":true}`)
 
 	ctx := context.Background()
 	info, err := mgr.Create(ctx, 720, 1600, 320)
@@ -224,7 +224,7 @@ func TestVDisplayJPEGProtocolErrors(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			mgr, _ := newVDisplayFakeHelper(t, tc.payload, `{"ok":true}`)
+			mgr, _ := newVDisplayFakeHelper(t, tc.payload, `{"ok":true,"injected":true}`)
 			if _, err := mgr.Create(ctx, 720, 1600, 320); err != nil {
 				t.Fatalf("Create failed: %v", err)
 			}
@@ -250,7 +250,7 @@ func TestVDisplayJPEGProtocolErrors(t *testing.T) {
 func TestVDisplayScreenshotJPEGPassthrough(t *testing.T) {
 	ctx := context.Background()
 	jpegBytes := makeTestJPEG(t)
-	mgr, _ := newVDisplayFakeHelper(t, makeTestCaptureJSON(t, jpegBytes, 78), `{"ok":true}`)
+	mgr, _ := newVDisplayFakeHelper(t, makeTestCaptureJSON(t, jpegBytes, 78), `{"ok":true,"injected":true}`)
 	be := NewShellBackend(filepath.Join(t.TempDir(), ".ag_cache", "helper.jar"), 2*time.Second)
 	defer be.Close()
 	be.vdisp = mgr
@@ -302,7 +302,7 @@ func TestVDisplayScreenshotJPEGPassthrough(t *testing.T) {
 func TestVDisplayBlankFlagFromHelper(t *testing.T) {
 	ctx := context.Background()
 	blackJPEG := makeSolidJPEG(t, 16, 16, 0, 0, 0)
-	mgr, _ := newVDisplayFakeHelper(t, makeTestCaptureJSON(t, blackJPEG, 78), `{"ok":true}`)
+	mgr, _ := newVDisplayFakeHelper(t, makeTestCaptureJSON(t, blackJPEG, 78), `{"ok":true,"injected":true}`)
 	be := NewShellBackend(filepath.Join(t.TempDir(), ".ag_cache", "helper.jar"), 2*time.Second)
 	defer be.Close()
 	be.vdisp = mgr
@@ -347,7 +347,7 @@ func TestScreenshotProtectedScreenDetectedBeforeOverlay(t *testing.T) {
 	ctx := context.Background()
 
 	blackJPEG := makeSolidJPEG(t, 16, 16, 0, 0, 0)
-	mgr, _ := newVDisplayFakeHelper(t, makeTestCaptureJSON(t, blackJPEG, 78), `{"ok":true}`)
+	mgr, _ := newVDisplayFakeHelper(t, makeTestCaptureJSON(t, blackJPEG, 78), `{"ok":true,"injected":true}`)
 	be := NewShellBackend(filepath.Join(t.TempDir(), ".ag_cache", "helper.jar"), 2*time.Second)
 	defer be.Close()
 	be.vdisp = mgr
@@ -371,7 +371,7 @@ func TestScreenshotProtectedScreenDetectedBeforeOverlay(t *testing.T) {
 	}
 
 	// A normal (non-black) frame is not protected, even with a tap marker drawn.
-	mgr2, _ := newVDisplayFakeHelper(t, makeTestCaptureJSON(t, makeTestJPEG(t), 78), `{"ok":true}`)
+	mgr2, _ := newVDisplayFakeHelper(t, makeTestCaptureJSON(t, makeTestJPEG(t), 78), `{"ok":true,"injected":true}`)
 	be2 := NewShellBackend(filepath.Join(t.TempDir(), ".ag_cache", "helper.jar"), 2*time.Second)
 	defer be2.Close()
 	be2.vdisp = mgr2
@@ -434,7 +434,7 @@ func TestVDisplayQualityAndKeycodeHelpers(t *testing.T) {
 // send the exact tap/swipe/key payloads the Java helper expects.
 func TestVDisplayInputProtocol(t *testing.T) {
 	jpegBytes := makeTestJPEG(t)
-	mgr, readLog := newVDisplayFakeHelper(t, makeTestCaptureJSON(t, jpegBytes, 78), `{"ok":true}`)
+	mgr, readLog := newVDisplayFakeHelper(t, makeTestCaptureJSON(t, jpegBytes, 78), `{"ok":true,"injected":true}`)
 
 	be := NewShellBackend("", 2*time.Second)
 	defer be.Close()
@@ -460,6 +460,12 @@ func TestVDisplayInputProtocol(t *testing.T) {
 	}
 	if err := be.DoubleTapOnDisplay(ctx, info.DisplayID, 70, 80); err != nil {
 		t.Fatalf("DoubleTapOnDisplay via helper failed: %v", err)
+	}
+	be.touchMethodMu.RLock()
+	lastMethod := be.lastTouchMeth
+	be.touchMethodMu.RUnlock()
+	if lastMethod != "vdisplay-helper" {
+		t.Fatalf("last touch method = %q, want vdisplay-helper after helper injection", lastMethod)
 	}
 
 	var taps, swipes, keys int
@@ -540,6 +546,18 @@ func TestVDisplayInputHelperFailure(t *testing.T) {
 	}
 }
 
+func TestVDisplayInputRequiresInjectedTrue(t *testing.T) {
+	jpegBytes := makeTestJPEG(t)
+	mgr, _ := newVDisplayFakeHelper(t, makeTestCaptureJSON(t, jpegBytes, 78), `{"ok":true}`)
+	ctx := context.Background()
+	if _, err := mgr.Create(ctx, 720, 1600, 320); err != nil {
+		t.Fatalf("Create failed: %v", err)
+	}
+	if err := mgr.Tap(ctx, 7, 1, 2); err == nil || !strings.Contains(err.Error(), "injected=false") {
+		t.Fatalf("expected ok-without-injected to be rejected, got %v", err)
+	}
+}
+
 func TestInputTextMatchesAndVerificationNodeMatching(t *testing.T) {
 	// inputTextMatches: collapsed exact/contained match, masked fields never verify.
 	if !inputTextMatches("hello", "hello") {
@@ -609,7 +627,7 @@ func TestUITreeForDisplayPerDisplayCacheAndTap(t *testing.T) {
 	defer be.Close()
 
 	jpegBytes := makeTestJPEG(t)
-	mgr, readLog := newVDisplayFakeHelper(t, makeTestCaptureJSON(t, jpegBytes, 78), `{"ok":true}`)
+	mgr, readLog := newVDisplayFakeHelper(t, makeTestCaptureJSON(t, jpegBytes, 78), `{"ok":true,"injected":true}`)
 	be.vdisp = mgr
 
 	kernelScript := `
