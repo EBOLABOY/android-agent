@@ -41,6 +41,19 @@ type vdisplayResponse struct {
 	Bytes      int    `json:"bytes,omitempty"`
 	Quality    int    `json:"quality,omitempty"`
 	JPEGBase64 string `json:"jpeg_b64,omitempty"`
+	Blank      bool   `json:"blank,omitempty"`
+}
+
+// vdisplayCapture is one decoded VDisplayHelper capture plus the helper-side
+// blank-screen signal and dimensions. Blank is computed on the RGBA frame before
+// JPEG encoding, so callers can trust it even when they pass JPEG bytes through
+// without decoding.
+type vdisplayCapture struct {
+	JPEG    []byte
+	Width   int
+	Height  int
+	Quality int
+	Blank   bool
 }
 
 type vdisplayManager struct {
@@ -183,10 +196,11 @@ func decodeVDisplayJPEG(jpegB64 string) ([]byte, error) {
 	return raw, nil
 }
 
-// CaptureJPEG captures the active virtual display and returns JPEG bytes decoded from
-// VDisplayHelper's in-memory base64 payload ({"cmd":"capture","quality":q} ->
-// {"ok":true,"w":..,"h":..,"quality":..,"jpeg_b64":".."}). No temp files are used.
-func (m *vdisplayManager) CaptureJPEG(ctx context.Context, displayID, quality int) ([]byte, error) {
+// Capture captures the active virtual display and returns the decoded JPEG plus
+// helper-reported dimensions/blank flag from VDisplayHelper's in-memory payload
+// ({"cmd":"capture","quality":q} -> {"ok":true,"w":..,"h":..,"quality":..,
+// "blank":..,"jpeg_b64":".."}). No temp files are used.
+func (m *vdisplayManager) Capture(ctx context.Context, displayID, quality int) (*vdisplayCapture, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
@@ -216,7 +230,30 @@ func (m *vdisplayManager) CaptureJPEG(ctx context.Context, displayID, quality in
 	if err != nil {
 		return nil, err
 	}
-	return jpegBytes, nil
+	width, height := resp.Width, resp.Height
+	if width <= 0 || height <= 0 {
+		return nil, fmt.Errorf("VDisplayHelper capture returned invalid dimensions %dx%d", width, height)
+	}
+	respQuality := resp.Quality
+	if respQuality <= 0 {
+		respQuality = q
+	}
+	return &vdisplayCapture{
+		JPEG:    jpegBytes,
+		Width:   width,
+		Height:  height,
+		Quality: respQuality,
+		Blank:   resp.Blank,
+	}, nil
+}
+
+// CaptureJPEG is the legacy bytes-only wrapper around Capture.
+func (m *vdisplayManager) CaptureJPEG(ctx context.Context, displayID, quality int) ([]byte, error) {
+	capture, err := m.Capture(ctx, displayID, quality)
+	if err != nil {
+		return nil, err
+	}
+	return capture.JPEG, nil
 }
 
 // Tap injects a tap on the active virtual display via VDisplayHelper's persistent

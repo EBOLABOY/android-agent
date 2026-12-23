@@ -68,7 +68,8 @@ func makeTestJPEG(t *testing.T) []byte {
 func makeTestCaptureJSON(t *testing.T, jpegBytes []byte, quality int) string {
 	t.Helper()
 	b64 := base64.StdEncoding.EncodeToString(jpegBytes)
-	return `{"ok":true,"display_id":7,"w":8,"h":6,"quality":` + strconv.Itoa(quality) + `,"bytes":` + strconv.Itoa(len(jpegBytes)) + `,"jpeg_b64":"` + b64 + `"}`
+	blank := imgutil.DetectProtectedScreenJPEG(jpegBytes).Protected
+	return `{"ok":true,"display_id":7,"w":8,"h":6,"quality":` + strconv.Itoa(quality) + `,"bytes":` + strconv.Itoa(len(jpegBytes)) + `,"blank":` + strconv.FormatBool(blank) + `,"jpeg_b64":"` + b64 + `"}`
 }
 
 // newVDisplayFakeHelper starts a fake VDisplayHelper shell loop. captureResponse
@@ -240,6 +241,87 @@ func TestVDisplayJPEGProtocolErrors(t *testing.T) {
 	got, err := decodeVDisplayJPEG(wrapped)
 	if err != nil || !bytes.Equal(got, jpegBytes) {
 		t.Fatalf("whitespace-wrapped base64 failed: err=%v len=%d", err, len(got))
+	}
+}
+
+// When a virtual-display capture needs no crop/annotation/tap marker and the
+// helper JPEG is already <= TargetWidth, Go must pass its bytes through unchanged
+// (no jpeg.Decode / ProcessImage re-encode).
+func TestVDisplayScreenshotJPEGPassthrough(t *testing.T) {
+	ctx := context.Background()
+	jpegBytes := makeTestJPEG(t)
+	mgr, _ := newVDisplayFakeHelper(t, makeTestCaptureJSON(t, jpegBytes, 78), `{"ok":true}`)
+	be := NewShellBackend(filepath.Join(t.TempDir(), ".ag_cache", "helper.jar"), 2*time.Second)
+	defer be.Close()
+	be.vdisp = mgr
+	if _, err := mgr.Create(ctx, 720, 1600, 320); err != nil {
+		t.Fatalf("vdisplay Create failed: %v", err)
+	}
+
+	res, err := be.ScreenshotWithOptions(ctx, ScreenshotOptions{
+		TargetWidth: 720,
+		Quality:     78,
+		DisplayID:   7,
+	})
+	if err != nil {
+		t.Fatalf("ScreenshotWithOptions passthrough failed: %v", err)
+	}
+	if !bytes.Equal(res.JPEG, jpegBytes) {
+		t.Fatalf("expected raw JPEG passthrough (%d bytes), got re-encoded %d bytes", len(jpegBytes), len(res.JPEG))
+	}
+	if res.Width != 8 || res.Height != 6 || res.OrigWidth != 8 || res.OrigHeight != 6 {
+		t.Fatalf("unexpected passthrough dims: %dx%d orig %dx%d", res.Width, res.Height, res.OrigWidth, res.OrigHeight)
+	}
+	if !strings.Contains(res.CaptureMethod, "passthrough") {
+		t.Fatalf("expected passthrough capture method, got %q", res.CaptureMethod)
+	}
+	if res.ProtectedScreen {
+		t.Fatal("normal passthrough frame must not be protected")
+	}
+
+	// TargetWidth smaller than the helper JPEG width still uses the pixel pipeline.
+	shrunk, err := be.ScreenshotWithOptions(ctx, ScreenshotOptions{
+		TargetWidth: 4,
+		Quality:     78,
+		DisplayID:   7,
+	})
+	if err != nil {
+		t.Fatalf("ScreenshotWithOptions shrink failed: %v", err)
+	}
+	if bytes.Equal(shrunk.JPEG, jpegBytes) {
+		t.Fatal("expected re-encoding when TargetWidth < source width")
+	}
+	cfg, err := jpeg.DecodeConfig(bytes.NewReader(shrunk.JPEG))
+	if err != nil || cfg.Width != 4 {
+		t.Fatalf("expected shrunk jpeg width 4, got cfg=%+v err=%v", cfg, err)
+	}
+}
+
+// The helper computes `blank` on the raw RGBA grid before JPEG compression; Go
+// trusts that field for both passthrough and processed virtual captures.
+func TestVDisplayBlankFlagFromHelper(t *testing.T) {
+	ctx := context.Background()
+	blackJPEG := makeSolidJPEG(t, 16, 16, 0, 0, 0)
+	mgr, _ := newVDisplayFakeHelper(t, makeTestCaptureJSON(t, blackJPEG, 78), `{"ok":true}`)
+	be := NewShellBackend(filepath.Join(t.TempDir(), ".ag_cache", "helper.jar"), 2*time.Second)
+	defer be.Close()
+	be.vdisp = mgr
+	if _, err := mgr.Create(ctx, 720, 1600, 320); err != nil {
+		t.Fatalf("vdisplay Create failed: %v", err)
+	}
+	cap, err := mgr.Capture(ctx, 7, 78)
+	if err != nil {
+		t.Fatalf("Capture failed: %v", err)
+	}
+	if !cap.Blank || cap.Width != 8 || cap.Height != 6 || cap.Quality != 78 {
+		t.Fatalf("unexpected capture metadata: %+v", cap)
+	}
+	res, err := be.ScreenshotWithOptions(ctx, ScreenshotOptions{TargetWidth: 720, Quality: 78, DisplayID: 7})
+	if err != nil {
+		t.Fatalf("black passthrough screenshot failed: %v", err)
+	}
+	if !res.ProtectedScreen || res.ProtectedReason == "" {
+		t.Fatalf("expected protected screen from helper blank, got %+v", res)
 	}
 }
 

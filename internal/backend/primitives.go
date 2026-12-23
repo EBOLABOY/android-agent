@@ -148,16 +148,38 @@ func (b *ShellBackend) ScreenshotWithOptions(ctx context.Context, opts Screensho
 
 	start := time.Now()
 	var srcImg image.Image
+	var vdCapture *vdisplayCapture
 	captureMethod := "screencap-raw"
 
 	if opts.DisplayID > 0 {
 		// VDisplayHelper compresses the ImageReader frame to JPEG in memory and returns
-		// base64; no raw frame files are written or cleaned up.
-		jpegBytes, err := b.vdisp.CaptureJPEG(cctx, opts.DisplayID, opts.Quality)
+		// base64 plus helper-side blank/dimension metadata; no raw frame files are used.
+		cap, err := b.vdisp.Capture(cctx, opts.DisplayID, opts.Quality)
 		if err != nil {
 			return nil, err
 		}
-		decoded, err := jpeg.Decode(bytes.NewReader(jpegBytes))
+		vdCapture = cap
+		// Raw-JPEG passthrough: when nothing needs a pixel transform and the helper's
+		// JPEG is already <= the requested target width, avoid decoding and re-encoding
+		// the frame. ProcessImage never upscales, so the helper's bytes are already final.
+		if opts.Crop == nil && !opts.Annotate && opts.TapMarker == nil &&
+			(opts.TargetWidth <= 0 || cap.Width <= opts.TargetWidth) {
+			return &ScreenshotResult{
+				JPEG:            cap.JPEG,
+				Width:           cap.Width,
+				Height:          cap.Height,
+				OrigWidth:       cap.Width,
+				OrigHeight:      cap.Height,
+				CropWidth:       cap.Width,
+				CropHeight:      cap.Height,
+				ProtectedScreen: cap.Blank,
+				ProtectedReason: vdisplayProtectedReason(cap.Blank),
+				DisplayID:       opts.DisplayID,
+				CaptureMethod:   fmt.Sprintf("vdisplay-imagereader-jpeg-passthrough-d%d", opts.DisplayID),
+				ElapsedMs:       time.Since(start).Milliseconds(),
+			}, nil
+		}
+		decoded, err := jpeg.Decode(bytes.NewReader(cap.JPEG))
 		if err != nil {
 			return nil, fmt.Errorf("decode virtual display jpeg: %w", err)
 		}
@@ -200,10 +222,19 @@ func (b *ShellBackend) ScreenshotWithOptions(ctx context.Context, opts Screensho
 		}
 	}
 
-	// Protected-screen detection MUST inspect the raw frame before ProcessImage draws
-	// Set-of-Mark boxes or the tap crosshair (either would make an all-black frame
-	// non-black and hide FLAG_SECURE protection).
-	protected := imgutil.DetectProtectedScreenImage(srcImg)
+	// Protected-screen detection happens before overlays. For virtual displays the
+	// helper already sampled the raw RGBA frame (32x32 grid) before JPEG compression;
+	// main-display captures use the decoded raw frame.
+	protected := imgutil.ProtectedScreenResult{}
+	if vdCapture != nil {
+		protected.Protected = vdCapture.Blank
+		protected.NeedUserTakeover = vdCapture.Blank
+		if vdCapture.Blank {
+			protected.Reason = vdisplayProtectedReason(true)
+		}
+	} else {
+		protected = imgutil.DetectProtectedScreenImage(srcImg)
+	}
 
 	proc, err := imgutil.ProcessImage(srcImg, imgutil.ProcessOptions{
 		TargetWidth: opts.TargetWidth,
@@ -242,6 +273,13 @@ func (b *ShellBackend) ScreenshotWithOptions(ctx context.Context, opts Screensho
 		CaptureMethod:   captureMethod,
 		ElapsedMs:       time.Since(start).Milliseconds(),
 	}, nil
+}
+
+func vdisplayProtectedReason(blank bool) string {
+	if !blank {
+		return ""
+	}
+	return "raw captured frame is entirely black (possible secure/FLAG_SECURE window); ask the user to take over"
 }
 
 var criticalSystemPackages = map[string]bool{

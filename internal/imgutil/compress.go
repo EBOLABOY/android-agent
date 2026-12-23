@@ -12,11 +12,13 @@ import (
 )
 
 type CompressedImage struct {
-	JPEG       []byte
-	OrigWidth  int
-	OrigHeight int
-	Width      int
-	Height     int
+	JPEG            []byte
+	OrigWidth       int
+	OrigHeight      int
+	Width           int
+	Height          int
+	ProtectedScreen bool
+	ProtectedReason string
 }
 
 // DecodeRawScreencap decodes Android's raw `screencap` RGBA_8888 / RGBX_8888 binary output.
@@ -66,7 +68,16 @@ func CompressRawScreencap(raw []byte, targetWidth, quality int) (*CompressedImag
 	if err != nil {
 		return nil, err
 	}
-	return CompressImage(rgba, targetWidth, quality)
+	// Detect a protected/all-black frame from the already-decoded RGBA pixels so
+	// callers never need to decode the raw screencap a second time.
+	protected := DetectProtectedScreenImage(rgba)
+	out, err := CompressImage(rgba, targetWidth, quality)
+	if err != nil {
+		return nil, err
+	}
+	out.ProtectedScreen = protected.Protected
+	out.ProtectedReason = protected.Reason
+	return out, nil
 }
 
 // CompressPNG decodes PNG bytes (e.g. `screencap -p` fallback), scales proportionally to targetWidth,
@@ -76,7 +87,14 @@ func CompressPNG(pngBytes []byte, targetWidth, quality int) (*CompressedImage, e
 	if err != nil {
 		return nil, fmt.Errorf("decode png: %w", err)
 	}
-	return CompressImage(img, targetWidth, quality)
+	protected := DetectProtectedScreenImage(img)
+	out, err := CompressImage(img, targetWidth, quality)
+	if err != nil {
+		return nil, err
+	}
+	out.ProtectedScreen = protected.Protected
+	out.ProtectedReason = protected.Reason
+	return out, nil
 }
 
 // CompressImage resizes src proportionally to targetWidth (if src.Width > targetWidth)

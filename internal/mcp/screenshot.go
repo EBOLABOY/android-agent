@@ -2,7 +2,9 @@ package mcp
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"strings"
 	"time"
@@ -79,6 +81,7 @@ func (s *Server) takeScreenshot(ctx context.Context, req screenshotRequest) (map
 	if res.Height > 0 && cropH > 0 {
 		scaleY = float64(cropH) / float64(res.Height)
 	}
+	jpegDigest := sha256.Sum256(res.JPEG)
 	metaObj := map[string]any{
 		"display_id":      req.DisplayID,
 		"screen_width":    res.OrigWidth,
@@ -95,6 +98,7 @@ func (s *Server) takeScreenshot(ctx context.Context, req screenshotRequest) (map
 		"annotated_count": res.AnnotatedCount,
 		"mark_last_tap":   req.MarkLastTap,
 		"tap_marked":      res.TapMarked,
+		"jpeg_sha256":     hex.EncodeToString(jpegDigest[:]),
 	}
 	if marker != nil {
 		metaObj["last_tap"] = map[string]int{"x": marker.X, "y": marker.Y}
@@ -127,7 +131,7 @@ func (s *Server) takeScreenshot(ctx context.Context, req screenshotRequest) (map
 	}
 	meta, _ := json.Marshal(metaObj)
 	if protected.Protected {
-		s.loopGuard.Reset()
+		s.resetLoopGuard(req.DisplayID)
 		content := []map[string]any{
 			{"type": "text", "text": string(meta)},
 			{"type": "text", "text": "PROTECTED_SCREEN: the capture is entirely black or blocked by a secure window. Stop automation and ask the user to take over."},

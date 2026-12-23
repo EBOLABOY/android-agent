@@ -22,10 +22,12 @@ import java.nio.ByteBuffer;
  *   {"cmd":"ping"}
  *       -> {"ok":true,"display_id":N,"w":W,"h":H,"dpi":D}
  *   {"cmd":"capture","quality":78}                (quality optional, default 78, clamped 1..100)
- *       -> {"ok":true,"display_id":N,"w":W,"h":H,"quality":Q,"bytes":LEN,"jpeg_b64":"..."}
+ *       -> {"ok":true,"display_id":N,"w":W,"h":H,"quality":Q,"bytes":LEN,"blank":false,"jpeg_b64":"..."}
  *       The latest ImageReader frame is converted to a Bitmap in memory, JPEG compressed and base64
  *       encoded; no raw RGBA frame is ever written to disk. The last frame is cached as a Bitmap so
  *       repeated captures of a static virtual display still succeed.
+ *       `blank` is computed from a 32x32 RGBA grid before JPEG compression (same R+G+B <= 6
+ *       criterion as the Go protected-screen detector), so Go can trust it without decoding.
  *   {"cmd":"input","action":"tap","x":X,"y":Y [,"duration_ms":H] [,"display_id":N]}
  *   {"cmd":"input","action":"swipe","x1":X1,"y1":Y1,"x2":X2,"y2":Y2 [,"duration_ms":D] [,"display_id":N]}
  *   {"cmd":"input","action":"key","keycode":"KEYCODE_BACK"|4 [,"display_id":N]}
@@ -41,6 +43,8 @@ import java.nio.ByteBuffer;
  */
 public class VDisplayHelper {
     private static final int DEFAULT_JPEG_QUALITY = 78;
+    private static final int BLACK_GRID_SIZE = 32;
+    private static final int BLACK_MAX_RGB_SUM = 6;
 
     // InputManager.INJECT_INPUT_EVENT_MODE_WAIT_FOR_FINISH
     private static final int INJECT_MODE_WAIT_FOR_FINISH = 2;
@@ -67,6 +71,7 @@ public class VDisplayHelper {
     private static Object sLastBitmap;
     private static int sLastBitmapW = 0;
     private static int sLastBitmapH = 0;
+    private static boolean sLastBlank = false;
 
     // Lazily resolved InputManager / injectInputEvent reflection handles, shared by all requests.
     private static Object sInputManager;
@@ -258,6 +263,7 @@ public class VDisplayHelper {
                     ByteBuffer bb = (ByteBuffer) planeCls.getMethod("getBuffer").invoke(plane0);
 
                     ByteBuffer packed = readPackedRgba(bb, w, h, rowStride, pixelStride);
+                    boolean blank = isBlankRgba(packed, w, h);
                     Object bmp = createBitmap(w, h);
                     try {
                         copyPixelsToBitmap(bmp, packed);
@@ -272,6 +278,7 @@ public class VDisplayHelper {
                     sLastBitmap = bmp;
                     sLastBitmapW = w;
                     sLastBitmapH = h;
+                    sLastBlank = blank;
                     sWidth = w;
                     sHeight = h;
                 } finally {
@@ -299,6 +306,7 @@ public class VDisplayHelper {
                     .append(",\"h\":").append(sLastBitmapH)
                     .append(",\"quality\":").append(quality)
                     .append(",\"bytes\":").append(jpeg.length)
+                    .append(",\"blank\":").append(sLastBlank)
                     .append(",\"jpeg_b64\":\"").append(b64).append("\"}");
             emit(sb.toString());
         } catch (Throwable t) {
@@ -351,6 +359,28 @@ public class VDisplayHelper {
         }
         dst.rewind();
         return dst;
+    }
+
+    /**
+     * 32x32 inclusive grid over the tightly packed RGBA frame. A frame is blank only when
+     * every sampled pixel has R+G+B <= 6. This mirrors imgutil.DetectProtectedScreenImage
+     * and runs before JPEG encoding so Go can skip decoding/processing without losing the
+     * FLAG_SECURE/all-black signal.
+     */
+    private static boolean isBlankRgba(ByteBuffer packed, int w, int h) {
+        if (packed == null || w <= 0 || h <= 0) return false;
+        int limit = packed.limit();
+        for (int row = 0; row < BLACK_GRID_SIZE; row++) {
+            int y = h > 1 ? row * (h - 1) / (BLACK_GRID_SIZE - 1) : 0;
+            for (int col = 0; col < BLACK_GRID_SIZE; col++) {
+                int x = w > 1 ? col * (w - 1) / (BLACK_GRID_SIZE - 1) : 0;
+                int idx = (y * w + x) * 4;
+                if (idx < 0 || idx + 2 >= limit) return false;
+                int sum = (packed.get(idx) & 0xFF) + (packed.get(idx + 1) & 0xFF) + (packed.get(idx + 2) & 0xFF);
+                if (sum > BLACK_MAX_RGB_SUM) return false;
+            }
+        }
+        return true;
     }
 
     private static Object createBitmap(int w, int h) throws Exception {
@@ -906,6 +936,7 @@ public class VDisplayHelper {
         }
         sLastBitmapW = 0;
         sLastBitmapH = 0;
+        sLastBlank = false;
         sDisplayId = -1;
     }
 

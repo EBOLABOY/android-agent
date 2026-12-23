@@ -3,7 +3,9 @@ package mcp
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"image"
@@ -45,6 +47,8 @@ type fakeBackend struct {
 	cachedNodes      map[int]backend.UINode
 	rotation         int
 	uiTreeDelay      time.Duration
+	uiTreeCalls      int
+	uiTreeErr        error
 	tapDelay         time.Duration
 	customTree       *backend.UITreeResult
 	blackShot        bool
@@ -361,9 +365,14 @@ func (f *fakeBackend) UITree(_ context.Context, _ backend.UITreeOptions) (*backe
 	f.mu.Lock()
 	delay := f.uiTreeDelay
 	custom := f.customTree
+	uiErr := f.uiTreeErr
+	f.uiTreeCalls++
 	f.mu.Unlock()
 	if delay > 0 {
 		time.Sleep(delay)
+	}
+	if uiErr != nil {
+		return nil, uiErr
 	}
 	if custom != nil {
 		copyRes := *custom
@@ -1308,5 +1317,123 @@ func TestProtectedScreenResponse(t *testing.T) {
 	meta := textMeta(t, env)
 	if meta["protected_screen"] != true || meta["need_user_takeover"] != true {
 		t.Fatalf("expected protected flags on action screenshot, got %+v", meta)
+	}
+}
+
+// return_state="none" must not fetch a tree or advance the ScreenDiff baseline.
+func TestReturnStateNoneDoesNotRefreshOrConsumeDiffBaseline(t *testing.T) {
+	_, be, _, ts := newTestServer(t)
+	tok := "test-secret-token-123456"
+	if env, body := callToolInTest(t, ts, tok, 1, "phone_ui_tree", map[string]any{"full": true}); env.Result.IsError {
+		t.Fatalf("baseline ui_tree failed: %s", body)
+	}
+	be.mu.Lock()
+	callsBefore := be.uiTreeCalls
+	be.customTree = &backend.UITreeResult{
+		Package: "com.microsoft.emmx", Activity: ".Main",
+		Nodes: []backend.UINode{
+			{ID: 1, Type: "Button", Label: "确认", Bounds: [4]int{100, 200, 300, 280}},
+			{ID: 2, Type: "EditText", Label: "搜索", Bounds: [4]int{50, 100, 950, 180}},
+			{ID: 3, Type: "Button", Label: "新增按钮", Bounds: [4]int{400, 500, 700, 580}},
+		},
+		NodeCount: 3, RawCount: 20, ScreenWidth: 1080, ScreenHeight: 2400,
+		Text: "[1] Button: 确认\n[2] EditText: 搜索\n[3] Button: 新增按钮",
+	}
+	be.mu.Unlock()
+
+	env, body := callToolInTest(t, ts, tok, 2, "phone_tap", map[string]any{
+		"x": 500, "y": 500, "return_state": "none", "settle_ms": 0,
+	})
+	if env.Result.IsError {
+		t.Fatalf("phone_tap(return_state=none) failed: %s", body)
+	}
+	be.mu.Lock()
+	callsAfter := be.uiTreeCalls
+	be.mu.Unlock()
+	if callsAfter != callsBefore {
+		t.Fatalf("return_state=none triggered %d extra UI tree call(s)", callsAfter-callsBefore)
+	}
+
+	// The next explicit observation must diff against the original baseline (A),
+	// not against a hidden baseline pushed by the no-state tap.
+	_, body = callToolInTest(t, ts, tok, 3, "phone_ui_tree", map[string]any{})
+	if !strings.Contains(string(body), "ScreenDiff: diff") || !strings.Contains(string(body), "+ [3]") {
+		t.Fatalf("expected diff against original baseline, got: %s", body)
+	}
+}
+
+// In a virtual-display screenshot state with no UI tree, LoopGuard must use the
+// JPEG bytes' SHA-256 so identical frames can be recognized as noEffect.
+func TestScreenshotStateUsesJPEGHashWhenNoUITree(t *testing.T) {
+	srv, be, _, ts := newTestServer(t)
+	tok := "test-secret-token-123456"
+	be.mu.Lock()
+	be.uiTreeErr = fmt.Errorf("ui tree unavailable for test")
+	be.mu.Unlock()
+	args := map[string]any{"x": 500, "y": 500, "return_state": "screenshot", "settle_ms": 0}
+
+	var jpegBytes []byte
+	for i := 0; i < 5; i++ {
+		env, body := callToolInTest(t, ts, tok, 10+i, "phone_tap", args)
+		if env.Result.IsError {
+			t.Fatalf("screenshot-state tap %d failed: %s", i+1, body)
+		}
+		for _, block := range env.Result.Content {
+			if block["type"] == "image" {
+				data, _ := block["data"].(string)
+				decoded, err := base64.StdEncoding.DecodeString(data)
+				if err != nil {
+					t.Fatalf("decode screenshot image: %v", err)
+				}
+				jpegBytes = decoded
+			}
+		}
+		if i == 0 {
+			meta := textMeta(t, env)
+			if meta["state_hash_source"] != "screenshot" {
+				t.Fatalf("expected screenshot hash source, got %+v", meta)
+			}
+		}
+		if i == 4 && !strings.Contains(string(body), "consecutive actions produced no screen change") {
+			t.Fatalf("expected LoopGuard noEffect warning based on screenshot hashes, got: %s", body)
+		}
+	}
+	if len(jpegBytes) == 0 {
+		t.Fatal("no screenshot JPEG bytes captured")
+	}
+	wantHash := sha256.Sum256(jpegBytes)
+	if got := srv.getScreenHash(0); got != hex.EncodeToString(wantHash[:]) {
+		t.Fatalf("screen hash = %q, want JPEG sha256 %q", got, hex.EncodeToString(wantHash[:]))
+	}
+}
+
+func TestLoopGuardIsolatedByDisplayID(t *testing.T) {
+	_, _, _, ts := newTestServer(t)
+	tok := "test-secret-token-123456"
+	if env, body := callToolInTest(t, ts, tok, 1, "phone_vdisplay_create", map[string]any{"width": 720, "height": 1600, "dpi": 300}); env.Result.IsError {
+		t.Fatalf("vdisplay create failed: %s", body)
+	}
+	mainArgs := map[string]any{"x": 500, "y": 500, "return_state": "none", "settle_ms": 0}
+	for i := 0; i < 5; i++ {
+		env, body := callToolInTest(t, ts, tok, 10+i, "phone_tap", mainArgs)
+		if env.Result.IsError {
+			t.Fatalf("main display tap %d failed: %s", i+1, body)
+		}
+		if i >= 2 && !strings.Contains(string(body), "LoopGuard:") {
+			t.Fatalf("main display tap %d expected LoopGuard warning, got: %s", i+1, body)
+		}
+	}
+
+	// A first identical tap on the virtual display must start with a fresh guard.
+	vdArgs := map[string]any{"display_id": 5, "x": 500, "y": 500, "return_state": "none", "settle_ms": 0}
+	env, body := callToolInTest(t, ts, tok, 20, "phone_tap", vdArgs)
+	if env.Result.IsError || strings.Contains(string(body), "LoopGuard:") {
+		t.Fatalf("virtual display tap should not inherit main-screen LoopGuard state: %s", body)
+	}
+
+	// Main display still reaches its own repeat trip on the next identical call.
+	env, body = callToolInTest(t, ts, tok, 21, "phone_tap", mainArgs)
+	if !env.Result.IsError || !strings.Contains(string(body), "LoopGuard: blocked") {
+		t.Fatalf("expected main display repeat trip to stay latched, got: %s", body)
 	}
 }

@@ -212,29 +212,31 @@
 .end method
 
 .method private static findRootNodeOnDisplay(Landroid/app/UiAutomation;I)Landroid/view/accessibility/AccessibilityNodeInfo;
-    .locals 9
+    .locals 11
     # Target display > 0: UiAutomation.getWindowsOnAllDisplays() returns a SparseArray keyed by
-    # display id. Pick the TYPE_APPLICATION (primary) window root first, else the first root found;
-    # same preference as findRootNode. Returns null if the display/window is absent.
+    # display id. Prefer a TYPE_APPLICATION window that is focused or active (avoids picking a
+    # lower stale page when a Chinese app shows an independent Dialog/popup window), then a
+    # TYPE_APPLICATION fallback, then the first root found. Returns null if absent.
     const/4 v0, 0x0
     :try_all_windows
     invoke-virtual {p0}, Landroid/app/UiAutomation;->getWindowsOnAllDisplays()Landroid/util/SparseArray;
     move-result-object v0
     :try_end_all_windows
     .catch Ljava/lang/Throwable; {:try_all_windows .. :try_end_all_windows} :ret_null
-    if-nez v0, :ret_null
+    if-eqz v0, :ret_null
 
     :try_get_display_windows
     invoke-virtual {v0, p1}, Landroid/util/SparseArray;->get(I)Ljava/lang/Object;
     move-result-object v0
     :try_end_get_display_windows
     .catch Ljava/lang/Throwable; {:try_get_display_windows .. :try_end_get_display_windows} :ret_null
-    if-nez v0, :ret_null
+    if-eqz v0, :ret_null
     check-cast v0, Ljava/util/List;
 
     const/4 v1, 0x0
     const/4 v7, 0x0
     const/4 v8, 0x1
+    const/4 v9, 0x0
     invoke-interface {v0}, Ljava/util/List;->size()I
     move-result v2
     const/4 v3, 0x0
@@ -245,7 +247,8 @@
     move-result-object v4
     check-cast v4, Landroid/view/accessibility/AccessibilityWindowInfo;
     if-eqz v4, :win_next
-    if-nez v7, :win_recycle
+    # Stop scanning once a focused/active TYPE_APPLICATION root has been found.
+    if-nez v9, :win_recycle
 
     :try_win_get
     invoke-virtual {v4}, Landroid/view/accessibility/AccessibilityWindowInfo;->getRoot()Landroid/view/accessibility/AccessibilityNodeInfo;
@@ -256,27 +259,64 @@
     :try_end_win_get
     .catch Ljava/lang/Throwable; {:try_win_get .. :try_end_win_get} :win_recycle
 
-    if-ne v6, v8, :save_fallback
+    if-ne v6, v8, :first_fallback
+
+    # TYPE_APPLICATION: isFocused() || isActive() wins.
+    const/4 v10, 0x0
+    :try_focus_active
+    invoke-virtual {v4}, Landroid/view/accessibility/AccessibilityWindowInfo;->isFocused()Z
+    move-result v10
+    if-nez v10, :got_focus_active
+    invoke-virtual {v4}, Landroid/view/accessibility/AccessibilityWindowInfo;->isActive()Z
+    move-result v10
+    :try_end_focus_active
+    .catch Ljava/lang/Throwable; {:try_focus_active .. :try_end_focus_active} :got_focus_active
+    :got_focus_active
+    if-eqz v10, :save_primary
+
+    # Preferred focused/active application window found; keep the first one.
+    if-nez v9, :store_preferred
+    :try_rec_pref_extra
+    invoke-virtual {v5}, Landroid/view/accessibility/AccessibilityNodeInfo;->recycle()V
+    :try_end_rec_pref_extra
+    .catch Ljava/lang/Throwable; {:try_rec_pref_extra .. :try_end_rec_pref_extra} :win_recycle
+    goto :win_recycle
+
+    :store_preferred
+    move-object v9, v5
+    goto :win_recycle
+
+    :save_primary
+    # TYPE_APPLICATION fallback (not focused/active): keep as v7, replacing any previous.
+    if-nez v7, :rec_old_primary
+    :set_primary
     move-object v7, v5
     if-eqz v1, :win_recycle
-    :try_rec_fb
+    :try_rec_first_for_primary
     invoke-virtual {v1}, Landroid/view/accessibility/AccessibilityNodeInfo;->recycle()V
-    :try_end_rec_fb
-    .catch Ljava/lang/Throwable; {:try_rec_fb .. :try_end_rec_fb} :clear_fb
-    :clear_fb
+    :try_end_rec_first_for_primary
+    .catch Ljava/lang/Throwable; {:try_rec_first_for_primary .. :try_end_rec_first_for_primary} :clear_first_for_primary
+    :clear_first_for_primary
     const/4 v1, 0x0
     goto :win_recycle
 
-    :save_fallback
+    :rec_old_primary
+    :try_rec_old_primary
+    invoke-virtual {v7}, Landroid/view/accessibility/AccessibilityNodeInfo;->recycle()V
+    :try_end_rec_old_primary
+    .catch Ljava/lang/Throwable; {:try_rec_old_primary .. :try_end_rec_old_primary} :set_primary
+    goto :set_primary
+
+    :first_fallback
     if-nez v1, :rec_extra
     move-object v1, v5
     goto :win_recycle
-
     :rec_extra
-    :try_rec_ex
+    :try_rec_extra
     invoke-virtual {v5}, Landroid/view/accessibility/AccessibilityNodeInfo;->recycle()V
-    :try_end_rec_ex
-    .catch Ljava/lang/Throwable; {:try_rec_ex .. :try_end_rec_ex} :win_recycle
+    :try_end_rec_extra
+    .catch Ljava/lang/Throwable; {:try_rec_extra .. :try_end_rec_extra} :win_recycle
+    goto :win_recycle
 
     :win_recycle
     :try_rec_w
@@ -289,11 +329,36 @@
     goto :win_loop
 
     :win_done
-    if-eqz v7, :ret_fallback
+    if-nez v9, :ret_preferred
+    if-nez v7, :ret_primary
+    return-object v1
+
+    :ret_primary
     return-object v7
 
-    :ret_fallback
-    return-object v1
+    :ret_preferred
+    # Free fallback roots that were collected before the focused/active root won.
+    if-eqz v7, :after_free_fb7
+    :after_free_fb7
+    if-eqz v1, :after_free_fb1
+    :after_free_fb1
+    return-object v9
+
+    :free_fb7
+    :try_free_fb7
+    invoke-virtual {v7}, Landroid/view/accessibility/AccessibilityNodeInfo;->recycle()V
+    :try_end_free_fb7
+    .catch Ljava/lang/Throwable; {:try_free_fb7 .. :try_end_free_fb7} :after_free_fb7
+    const/4 v7, 0x0
+    goto :after_free_fb7
+
+    :free_fb1
+    :try_free_fb1
+    invoke-virtual {v1}, Landroid/view/accessibility/AccessibilityNodeInfo;->recycle()V
+    :try_end_free_fb1
+    .catch Ljava/lang/Throwable; {:try_free_fb1 .. :try_end_free_fb1} :after_free_fb1
+    const/4 v1, 0x0
+    goto :after_free_fb1
 
     :ret_null
     const/4 v0, 0x0

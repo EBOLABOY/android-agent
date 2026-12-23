@@ -70,7 +70,7 @@ Minimal HTTP health/guard endpoints: `GET /health`, `GET /api/v1/status`, `POST 
 ```
 
 This runs:
-1. Smali assembly of `cliphelper.jar` (`AgentClip` + `AgentKernel`)
+1. Single-`classes.dex` assembly of `cliphelper.jar` (`AgentClip` + `AgentKernel` + `VDisplayHelper`; no `classes2.dex`)
 2. Full host unit & race tests (`go test -v -race ./...`, including `agentd` MCP/backend/guard/CDP and `ksu-sshd` auth/CIDR/loopback-forward tests)
 3. Static `linux/arm64` cross-compilation of `ksu-module/bin/agentd` and `ksu-module/bin/ksu-sshd`
 4. ELF static linkage verification

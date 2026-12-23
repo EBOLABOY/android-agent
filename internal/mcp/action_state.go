@@ -108,11 +108,55 @@ func (s *Server) setScreenHash(displayID int, hash string) {
 	s.hashMu.Unlock()
 }
 
+func (s *Server) clearScreenHash(displayID int) {
+	s.hashMu.Lock()
+	delete(s.screenHashes, displayID)
+	s.hashMu.Unlock()
+}
+
 func (s *Server) getScreenHash(displayID int) string {
 	s.hashMu.RLock()
 	h := s.screenHashes[displayID]
 	s.hashMu.RUnlock()
 	return h
+}
+
+// loopGuardFor returns the LoopGuard scoped to displayID. Main-screen and
+// virtual-display actions therefore never share repetition/no-effect/failure
+// streaks.
+func (s *Server) loopGuardFor(displayID int) *guard.LoopGuard {
+	s.loopGuardMu.Lock()
+	defer s.loopGuardMu.Unlock()
+	if s.loopGuards == nil {
+		s.loopGuards = make(map[int]*guard.LoopGuard)
+	}
+	g := s.loopGuards[displayID]
+	if g == nil {
+		g = guard.NewLoopGuard(3, 6)
+		s.loopGuards[displayID] = g
+	}
+	return g
+}
+
+func (s *Server) resetLoopGuard(displayID int) {
+	s.loopGuardMu.Lock()
+	g := s.loopGuards[displayID]
+	s.loopGuardMu.Unlock()
+	if g != nil {
+		g.Reset()
+	}
+}
+
+func (s *Server) resetAllLoopGuards() {
+	s.loopGuardMu.Lock()
+	guards := make([]*guard.LoopGuard, 0, len(s.loopGuards))
+	for _, g := range s.loopGuards {
+		guards = append(guards, g)
+	}
+	s.loopGuardMu.Unlock()
+	for _, g := range guards {
+		g.Reset()
+	}
 }
 
 // fetchUITree obtains a full purified UI tree for displayID. The concrete
@@ -152,8 +196,9 @@ func (s *Server) fetchUITree(ctx context.Context, displayID int, opts backend.UI
 	return tree, nil
 }
 
-// refreshScreenHash fetches a fresh tree, updates the diff baseline and returns
-// a hash for LoopGuard noEffect detection. It is deliberately best-effort.
+// refreshScreenHash fetches a fresh tree and returns a hash for LoopGuard
+// noEffect detection. It deliberately does NOT advance ScreenDiffer: only an
+// explicit observation/return_state=diff|tree may consume the diff baseline.
 func (s *Server) refreshScreenHash(ctx context.Context, displayID int) string {
 	tree, err := s.fetchUITree(ctx, displayID, backend.UITreeOptions{})
 	if err != nil || tree == nil {
@@ -161,9 +206,6 @@ func (s *Server) refreshScreenHash(ctx context.Context, displayID int) string {
 	}
 	h := screenHashFromTree(tree)
 	s.setScreenHash(displayID, h)
-	if s.screenDiffer != nil {
-		_ = s.screenDiffer.Update(displayID, snapshotFromUITree(tree))
-	}
 	return h
 }
 
@@ -229,6 +271,9 @@ func (s *Server) finishAction(ctx context.Context, displayID int, meta map[strin
 			meta["state_kind"] = "none"
 			meta["state_requested"] = rs
 			meta["state_degraded"] = true
+			// Do not leave a stale pre-action hash behind: with no tree there is
+			// no reliable post-action observation for LoopGuard noEffect.
+			s.clearScreenHash(displayID)
 			if err != nil {
 				meta["state_note"] = "UI tree unavailable: " + err.Error()
 			} else {
@@ -281,7 +326,7 @@ func (s *Server) finishAction(ctx context.Context, displayID int, meta map[strin
 		})
 		if err != nil {
 			if ok, reason := imgutil.DetectProtectedScreenError(err.Error()); ok {
-				s.loopGuard.Reset()
+				s.resetLoopGuard(displayID)
 				return protectedScreenFailure(reason, err)
 			}
 			meta["state_kind"] = "none"
@@ -296,10 +341,20 @@ func (s *Server) finishAction(ctx context.Context, displayID int, meta map[strin
 			if r, ok := shotMeta["protected_reason"]; ok {
 				meta["protected_reason"] = r
 			}
+			s.resetLoopGuard(displayID)
 		}
 		meta["state_kind"] = "screenshot"
 		meta["state_nodes"] = 0
 		meta["screenshot"] = shotMeta
+		// Prefer the target display's UI-tree hash for LoopGuard. If no UI tree is
+		// available, the screenshot bytes themselves are the screen observation:
+		// use their SHA-256 so repeated identical frames still count as noEffect.
+		if s.primeScreenHash(ctx, displayID) != "" {
+			meta["state_hash_source"] = "ui_tree"
+		} else if jhash, ok := shotMeta["jpeg_sha256"].(string); ok && jhash != "" {
+			s.setScreenHash(displayID, jhash)
+			meta["state_hash_source"] = "screenshot"
+		}
 		b, _ := json.Marshal(meta)
 		content := []map[string]any{{"type": "text", "text": string(b)}}
 		content = append(content, shotContent...)

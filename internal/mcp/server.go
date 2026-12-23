@@ -81,7 +81,8 @@ type Server struct {
 	lastTap map[int]lastTapInfo
 
 	screenDiffer *backend.ScreenDiffer
-	loopGuard    *guard.LoopGuard
+	loopGuardMu  sync.Mutex
+	loopGuards   map[int]*guard.LoopGuard
 	hashMu       sync.RWMutex
 	screenHashes map[int]string
 }
@@ -147,7 +148,7 @@ func NewServer(cfg *config.Config, be backend.DeviceBackend, g *guard.Guard, cdp
 		sseCancels:   make(map[int]context.CancelFunc),
 		lastTap:      make(map[int]lastTapInfo),
 		screenDiffer: backend.NewScreenDiffer(),
-		loopGuard:    guard.NewLoopGuard(3, 6),
+		loopGuards:   make(map[int]*guard.LoopGuard),
 		screenHashes: make(map[int]string),
 	}
 
@@ -832,7 +833,8 @@ func (s *Server) callTool(ctx context.Context, name string, args map[string]any)
 		// detection without consuming the ScreenDiff first-frame baseline.
 		beforeHash = s.primeScreenHash(ctx, displayID)
 	}
-	decision := s.loopGuard.Before(name, loopGuardArgsKey(args), beforeHash)
+	loopGuard := s.loopGuardFor(displayID)
+	decision := loopGuard.Before(name, loopGuardArgsKey(args), beforeHash)
 	if decision.Blocked {
 		return textErrorResult(fmt.Sprintf("LoopGuard: blocked repeated/ineffective call to %s (%s). Inspect the screen with phone_ui_tree/phone_screenshot or change strategy instead of retrying blindly.", name, decision.Reason))
 	}
@@ -845,14 +847,19 @@ func (s *Server) callTool(ctx context.Context, name string, args map[string]any)
 	action := isActionTool(name)
 	afterHash := ""
 	if action && !failed {
-		afterHash = s.getScreenHash(displayID)
-		if afterHash == "" || afterHash == beforeHash {
-			if fresh := s.refreshScreenHash(ctx, displayID); fresh != "" {
-				afterHash = fresh
+		// Explicit return_state="none" opts out of any post-action observation.
+		// In particular, never fetch a tree here: that would both add an RPC and
+		// (previously) consume the next ScreenDiff baseline.
+		if returnStateFromArgs(args) != "none" {
+			afterHash = s.getScreenHash(displayID)
+			if afterHash == "" || afterHash == beforeHash {
+				if fresh := s.refreshScreenHash(ctx, displayID); fresh != "" {
+					afterHash = fresh
+				}
 			}
 		}
 	}
-	s.loopGuard.After(name, action, beforeHash, afterHash, failed)
+	loopGuard.After(name, action, beforeHash, afterHash, failed)
 	if decision.Warning != "" {
 		warning := decision.Warning
 		if decision.Reason != "" {
@@ -881,7 +888,7 @@ func (s *Server) callToolInner(ctx context.Context, name string, args map[string
 		return textJSONResult(map[string]any{"ok": true, "guard": st}, false)
 	case "agent_resume":
 		st := s.guard.ResumeManual()
-		s.loopGuard.Reset()
+		s.resetAllLoopGuards()
 		return textJSONResult(map[string]any{"ok": true, "guard": st}, false)
 	}
 
@@ -948,7 +955,7 @@ func (s *Server) callToolInner(ctx context.Context, name string, args map[string
 		})
 		if err != nil {
 			if ok, reason := imgutil.DetectProtectedScreenError(err.Error()); ok {
-				s.loopGuard.Reset()
+				s.resetLoopGuard(displayID)
 				return protectedScreenFailure(reason, err)
 			}
 			return textErrorResult(err.Error())

@@ -6,7 +6,6 @@ import (
 	_ "embed"
 	"errors"
 	"fmt"
-	"image/png"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -252,11 +251,6 @@ func (b *ShellBackend) Screenshot(ctx context.Context, targetWidth, quality int)
 	rawOut, rawErr := exec.CommandContext(cctx, "/system/bin/screencap").Output()
 	if rawErr == nil && len(rawOut) > 16 {
 		if compressed, err := imgutil.CompressRawScreencap(rawOut, targetWidth, quality); err == nil {
-			// Detect protected (all-black/FLAG_SECURE) frames from the raw pixels.
-			protected := imgutil.ProtectedScreenResult{}
-			if rgba, derr := imgutil.DecodeRawScreencap(rawOut); derr == nil {
-				protected = imgutil.DetectProtectedScreenImage(rgba)
-			}
 			b.screenMu.Lock()
 			b.cachedScreen.Width = compressed.OrigWidth
 			b.cachedScreen.Height = compressed.OrigHeight
@@ -267,8 +261,8 @@ func (b *ShellBackend) Screenshot(ctx context.Context, targetWidth, quality int)
 				Height:          compressed.Height,
 				OrigWidth:       compressed.OrigWidth,
 				OrigHeight:      compressed.OrigHeight,
-				ProtectedScreen: protected.Protected,
-				ProtectedReason: protected.Reason,
+				ProtectedScreen: compressed.ProtectedScreen,
+				ProtectedReason: compressed.ProtectedReason,
 				CaptureMethod:   "screencap-raw",
 				ElapsedMs:       time.Since(start).Milliseconds(),
 			}, nil
@@ -279,10 +273,6 @@ func (b *ShellBackend) Screenshot(ctx context.Context, targetWidth, quality int)
 	pngOut, pngErr := exec.CommandContext(cctx, "/system/bin/screencap", "-p").Output()
 	if pngErr != nil {
 		return nil, fmt.Errorf("screencap failed (raw=%v, png=%v)", rawErr, pngErr)
-	}
-	protected := imgutil.ProtectedScreenResult{}
-	if decoded, derr := png.Decode(bytes.NewReader(pngOut)); derr == nil {
-		protected = imgutil.DetectProtectedScreenImage(decoded)
 	}
 	compressed, err := imgutil.CompressPNG(pngOut, targetWidth, quality)
 	if err != nil {
@@ -298,8 +288,8 @@ func (b *ShellBackend) Screenshot(ctx context.Context, targetWidth, quality int)
 		Height:          compressed.Height,
 		OrigWidth:       compressed.OrigWidth,
 		OrigHeight:      compressed.OrigHeight,
-		ProtectedScreen: protected.Protected,
-		ProtectedReason: protected.Reason,
+		ProtectedScreen: compressed.ProtectedScreen,
+		ProtectedReason: compressed.ProtectedReason,
 		CaptureMethod:   "screencap-png-fallback",
 		ElapsedMs:       time.Since(start).Milliseconds(),
 	}, nil
