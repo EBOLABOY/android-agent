@@ -93,6 +93,7 @@ func main() {
 		configPath  = flag.String("config", "/data/adb/android_agent/config.json", "Path to config.json")
 		initConfig  = flag.Bool("init-config", true, "Create default config with random token if missing")
 		logFile     = flag.String("log-file", "", "Optional log file path with 2MB in-process rotation")
+		profile     = flag.String("profile", "full", "MCP tool profile: gui (compact GUI/vdisplay/app set) or full")
 		showVersion = flag.Bool("version", false, "Print version and exit")
 	)
 	flag.Parse()
@@ -100,6 +101,13 @@ func main() {
 	if *showVersion {
 		fmt.Printf("%s %s\n", mcp.ServerName, mcp.ServerVersion)
 		return
+	}
+	prof := strings.ToLower(strings.TrimSpace(*profile))
+	if prof == "" {
+		prof = "full"
+	}
+	if prof != "full" && prof != "gui" {
+		log.Fatalf("invalid --profile=%q (use gui or full)", *profile)
 	}
 
 	tzMsg := initAndroidTimezone()
@@ -147,8 +155,9 @@ func main() {
 		Logger:        logf,
 	})
 
-	srv := mcp.NewServer(cfg, be, g, cdpClient, logf)
+	srv := mcp.NewServer(cfg, be, g, cdpClient, logf, prof)
 	g.SetListener(srv)
+	logf("mcp tool profile: %s", prof)
 
 	// Run initial guard check before opening port 8765 so we never bind while a guarded app is active
 	g.CheckOnce(ctx)

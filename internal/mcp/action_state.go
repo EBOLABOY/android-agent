@@ -1,0 +1,366 @@
+package mcp
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"strings"
+	"time"
+
+	"android-agent/internal/backend"
+	"android-agent/internal/guard"
+	"android-agent/internal/imgutil"
+)
+
+var actionTools = map[string]bool{
+	"phone_tap":           true,
+	"phone_double_tap":    true,
+	"phone_tap_node":      true,
+	"phone_scroll_node":   true,
+	"phone_long_press":    true,
+	"phone_swipe":         true,
+	"phone_keyevent":      true,
+	"phone_key":           true,
+	"phone_input_text":    true,
+	"phone_tap_and_type":  true,
+	"phone_launch_app":    true,
+	"phone_stop_app":      true,
+	"phone_open_deeplink": true,
+}
+
+func isActionTool(name string) bool {
+	return actionTools[name]
+}
+
+func loopGuardExempt(name string) bool {
+	switch name {
+	case "phone_status", "phone_device_info", "agent_pause", "agent_resume":
+		return true
+	default:
+		return false
+	}
+}
+
+func normalizeReturnState(s string) string {
+	switch strings.ToLower(strings.TrimSpace(s)) {
+	case "none", "diff", "tree", "screenshot":
+		return strings.ToLower(strings.TrimSpace(s))
+	case "":
+		return "diff"
+	default:
+		return "diff"
+	}
+}
+
+func clampSettleMs(ms int) int {
+	if ms < 0 {
+		return 0
+	}
+	if ms > 5000 {
+		return 5000
+	}
+	return ms
+}
+
+func settleMsFromArgs(args map[string]any) int {
+	return clampSettleMs(getInt(args, "settle_ms", 350))
+}
+
+func returnStateFromArgs(args map[string]any) string {
+	return normalizeReturnState(getString(args, "return_state", "diff"))
+}
+
+func screenHashFromTree(tree *backend.UITreeResult) string {
+	if tree == nil {
+		return ""
+	}
+	h := sha256.New()
+	fmt.Fprintf(h, "%s\x00%s\x00", tree.Package, tree.Activity)
+	for _, n := range tree.Nodes {
+		fmt.Fprintf(h, "%d|%s|%s|%s|%v|%t|%t|%t|%t|%t|%t\n",
+			n.ID, n.Type, n.Label, n.ResourceID, n.Bounds,
+			n.Clickable, n.Scrollable, n.Editable, n.Checkable, n.Checked, n.Selected)
+	}
+	return hex.EncodeToString(h.Sum(nil))
+}
+
+func snapshotFromUITree(tree *backend.UITreeResult) backend.ScreenSnapshot {
+	snap := backend.ScreenSnapshot{}
+	if tree == nil {
+		return snap
+	}
+	snap.Package = tree.Package
+	snap.Activity = tree.Activity
+	snap.Nodes = tree.Nodes
+	snap.Text = tree.Text
+	return snap
+}
+
+func (s *Server) setScreenHash(displayID int, hash string) {
+	if hash == "" {
+		return
+	}
+	s.hashMu.Lock()
+	s.screenHashes[displayID] = hash
+	s.hashMu.Unlock()
+}
+
+func (s *Server) getScreenHash(displayID int) string {
+	s.hashMu.RLock()
+	h := s.screenHashes[displayID]
+	s.hashMu.RUnlock()
+	return h
+}
+
+// fetchUITree obtains a full purified UI tree for displayID. The concrete
+// ShellBackend implements display-aware traversal; legacy/fake backends only
+// support display 0. Activity is best-effort enriched from the foreground.
+func (s *Server) fetchUITree(ctx context.Context, displayID int, opts backend.UITreeOptions) (*backend.UITreeResult, error) {
+	opts.DisplayID = displayID
+	var (
+		tree *backend.UITreeResult
+		err  error
+	)
+	if displayID > 0 {
+		db, ok := s.backend.(backend.DisplayUITreeBackend)
+		if !ok {
+			return nil, fmt.Errorf("backend %s does not support UI trees on display_id=%d", s.backend.Name(), displayID)
+		}
+		tree, err = db.UITreeForDisplay(ctx, displayID, opts)
+	} else {
+		tree, err = s.backend.UITree(ctx, opts)
+	}
+	if err != nil || tree == nil {
+		return tree, err
+	}
+	if tree.DisplayID == 0 && displayID > 0 {
+		tree.DisplayID = displayID
+	}
+	if tree.Activity == "" || tree.Package == "" {
+		if fg, ferr := s.backend.ForegroundAppOnDisplay(ctx, displayID); ferr == nil {
+			if tree.Package == "" {
+				tree.Package = fg.Package
+			}
+			if tree.Activity == "" {
+				tree.Activity = fg.Activity
+			}
+		}
+	}
+	return tree, nil
+}
+
+// refreshScreenHash fetches a fresh tree, updates the diff baseline and returns
+// a hash for LoopGuard noEffect detection. It is deliberately best-effort.
+func (s *Server) refreshScreenHash(ctx context.Context, displayID int) string {
+	tree, err := s.fetchUITree(ctx, displayID, backend.UITreeOptions{})
+	if err != nil || tree == nil {
+		return ""
+	}
+	h := screenHashFromTree(tree)
+	s.setScreenHash(displayID, h)
+	if s.screenDiffer != nil {
+		_ = s.screenDiffer.Update(displayID, snapshotFromUITree(tree))
+	}
+	return h
+}
+
+// primeScreenHash seeds the LoopGuard pre-action hash without advancing the
+// ScreenDiff baseline, so the first post-action diff can still be a full frame.
+func (s *Server) primeScreenHash(ctx context.Context, displayID int) string {
+	tree, err := s.fetchUITree(ctx, displayID, backend.UITreeOptions{})
+	if err != nil || tree == nil {
+		return ""
+	}
+	h := screenHashFromTree(tree)
+	s.setScreenHash(displayID, h)
+	return h
+}
+
+func (s *Server) waitAfterAction(ctx context.Context, settleMs int) error {
+	settleMs = clampSettleMs(settleMs)
+	if settleMs > 0 {
+		if err := sleepCtx(ctx, time.Duration(settleMs)*time.Millisecond); err != nil {
+			return err
+		}
+	}
+	if blocked, reason := s.guard.IsActionBlocked(); blocked {
+		return errors.New(reason)
+	}
+	return nil
+}
+
+func sleepCtx(ctx context.Context, d time.Duration) error {
+	if d <= 0 {
+		return nil
+	}
+	timer := time.NewTimer(d)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-timer.C:
+		return nil
+	}
+}
+
+// finishAction waits for UI settling and builds the single MCP response that
+// carries action metadata plus optional post-action state. For "diff", if the
+// target display has no usable UI tree, the state gracefully degrades to none.
+func (s *Server) finishAction(ctx context.Context, displayID int, meta map[string]any, returnState string, settleMs int) map[string]any {
+	rs := normalizeReturnState(returnState)
+	clamped := clampSettleMs(settleMs)
+	if err := s.waitAfterAction(ctx, clamped); err != nil {
+		return textErrorResult(err.Error())
+	}
+	meta["settle_ms"] = clamped
+	meta["return_state"] = rs
+
+	switch rs {
+	case "none":
+		meta["state_kind"] = "none"
+		return textJSONResult(meta, false)
+
+	case "diff", "tree":
+		tree, err := s.fetchUITree(ctx, displayID, backend.UITreeOptions{})
+		if err != nil || tree == nil || (tree.Empty && rs == "diff") {
+			meta["state_kind"] = "none"
+			meta["state_requested"] = rs
+			meta["state_degraded"] = true
+			if err != nil {
+				meta["state_note"] = "UI tree unavailable: " + err.Error()
+			} else {
+				meta["state_note"] = "target display has no usable UI tree; state omitted"
+			}
+			return textJSONResult(meta, false)
+		}
+		snap := snapshotFromUITree(tree)
+		opaque := len(tree.Nodes) == 0 && strings.TrimSpace(tree.Text) != ""
+		var diffRes backend.ScreenDiffResult
+		if !opaque {
+			diffRes = s.screenDiffer.Update(displayID, snap)
+		} else {
+			diffRes = backend.ScreenDiffResult{Mode: "full", Full: true, Text: tree.Text}
+		}
+		s.setScreenHash(displayID, screenHashFromTree(tree))
+		stateText := diffRes.Text
+		if rs == "tree" || opaque {
+			meta["state_kind"] = "tree"
+			meta["state_mode"] = "full"
+			stateText = tree.Text
+			if rs == "diff" {
+				meta["state_kind"] = "diff"
+				meta["state_full"] = true
+			}
+		} else {
+			meta["state_kind"] = "diff"
+			meta["state_mode"] = diffRes.Mode
+			meta["state_full"] = diffRes.Full
+		}
+		meta["state_nodes"] = tree.NodeCount
+		meta["state_added"] = diffRes.Added
+		meta["state_modified"] = diffRes.Modified
+		meta["state_removed"] = diffRes.Removed
+		meta["state_changed"] = diffRes.Changed
+		meta["state_total"] = diffRes.Total
+		b, _ := json.Marshal(meta)
+		content := []map[string]any{
+			{"type": "text", "text": string(b)},
+			{"type": "text", "text": fmt.Sprintf("Post-action state (%s, %s):\n%s", meta["state_kind"], meta["state_mode"], stateText)},
+		}
+		return map[string]any{"content": content, "isError": false}
+
+	case "screenshot":
+		shotMeta, shotContent, err := s.takeScreenshot(ctx, screenshotRequest{
+			Width:       s.cfg.ScreenshotWidth,
+			Quality:     s.cfg.ScreenshotJPEGQuality,
+			DisplayID:   displayID,
+			MarkLastTap: true,
+		})
+		if err != nil {
+			if ok, reason := imgutil.DetectProtectedScreenError(err.Error()); ok {
+				s.loopGuard.Reset()
+				return protectedScreenFailure(reason, err)
+			}
+			meta["state_kind"] = "none"
+			meta["state_requested"] = "screenshot"
+			meta["state_degraded"] = true
+			meta["state_note"] = "post-action screenshot failed: " + err.Error()
+			return textJSONResult(meta, false)
+		}
+		if p, _ := shotMeta["protected_screen"].(bool); p {
+			meta["protected_screen"] = true
+			meta["need_user_takeover"] = true
+			if r, ok := shotMeta["protected_reason"]; ok {
+				meta["protected_reason"] = r
+			}
+		}
+		meta["state_kind"] = "screenshot"
+		meta["state_nodes"] = 0
+		meta["screenshot"] = shotMeta
+		b, _ := json.Marshal(meta)
+		content := []map[string]any{{"type": "text", "text": string(b)}}
+		content = append(content, shotContent...)
+		return map[string]any{"content": content, "isError": false}
+
+	default:
+		meta["state_kind"] = "none"
+		return textJSONResult(meta, false)
+	}
+}
+
+func appendTextBlock(result map[string]any, text string) map[string]any {
+	if result == nil {
+		return result
+	}
+	var content []map[string]any
+	switch c := result["content"].(type) {
+	case []map[string]any:
+		content = append(content, c...)
+	case []any:
+		for _, item := range c {
+			if m, ok := item.(map[string]any); ok {
+				content = append(content, m)
+			}
+		}
+	}
+	content = append(content, map[string]any{"type": "text", "text": text})
+	result["content"] = content
+	return result
+}
+
+func appendPostActionStateWarning(result map[string]any, warning string) map[string]any {
+	if warning == "" {
+		return result
+	}
+	return appendTextBlock(result, "LoopGuard: "+warning)
+}
+
+// loopGuardArgsKey uses the deterministic normalizer supplied by the guard
+// package so map key order and integral float values do not defeat repetition
+// detection.
+func loopGuardArgsKey(args map[string]any) string {
+	return guard.NormalizeLoopArgs(args)
+}
+
+func protectedScreenFailure(reason string, err error) map[string]any {
+	meta := map[string]any{
+		"ok":                 false,
+		"protected_screen":   true,
+		"need_user_takeover": true,
+		"reason":             reason,
+	}
+	if err != nil {
+		meta["error"] = err.Error()
+	}
+	b, _ := json.Marshal(meta)
+	return map[string]any{
+		"content": []map[string]any{
+			{"type": "text", "text": string(b)},
+			{"type": "text", "text": "PROTECTED_SCREEN: stop automation and ask the user to take over."},
+		},
+		"isError": false,
+	}
+}

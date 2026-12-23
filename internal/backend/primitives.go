@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"image"
+	"image/jpeg"
 	"image/png"
 	"math/rand"
 	"os"
@@ -137,7 +138,9 @@ func (b *ShellBackend) DoubleTap(ctx context.Context, x, y int) error {
 // optionally crops and draws Set-of-Mark [id] bounding boxes from a fresh in-memory UI tree,
 // then scales and JPEG-encodes in pure Go.
 func (b *ShellBackend) ScreenshotWithOptions(ctx context.Context, opts ScreenshotOptions) (*ScreenshotResult, error) {
-	if opts.DisplayID <= 0 && !opts.Annotate && opts.Crop == nil {
+	// Pure fast path only when nothing extra is requested: no display, no crop, no
+	// annotations and no tap marker.
+	if opts.DisplayID <= 0 && !opts.Annotate && opts.Crop == nil && opts.TapMarker == nil {
 		return b.Screenshot(ctx, opts.TargetWidth, opts.Quality)
 	}
 	cctx, cancel := b.withTimeout(ctx)
@@ -148,22 +151,26 @@ func (b *ShellBackend) ScreenshotWithOptions(ctx context.Context, opts Screensho
 	captureMethod := "screencap-raw"
 
 	if opts.DisplayID > 0 {
-		rawOut, err := b.vdisp.CaptureRaw(cctx, opts.DisplayID)
+		// VDisplayHelper compresses the ImageReader frame to JPEG in memory and returns
+		// base64; no raw frame files are written or cleaned up.
+		jpegBytes, err := b.vdisp.CaptureJPEG(cctx, opts.DisplayID, opts.Quality)
 		if err != nil {
 			return nil, err
 		}
-		rgba, err := imgutil.DecodeRawScreencap(rawOut)
+		decoded, err := jpeg.Decode(bytes.NewReader(jpegBytes))
 		if err != nil {
-			return nil, fmt.Errorf("decode virtual display frame: %w", err)
+			return nil, fmt.Errorf("decode virtual display jpeg: %w", err)
 		}
-		srcImg = rgba
-		captureMethod = fmt.Sprintf("vdisplay-imagereader-d%d", opts.DisplayID)
+		srcImg = decoded
+		captureMethod = fmt.Sprintf("vdisplay-imagereader-jpeg-d%d", opts.DisplayID)
 	}
 
 	var boxes []imgutil.AnnotationBox
 	var uiText string
-	if opts.Annotate && opts.DisplayID <= 0 {
-		if treeRes, err := b.UITree(cctx, UITreeOptions{}); err == nil && treeRes != nil {
+	if opts.Annotate {
+		// Set-of-Mark annotations work for any display; boxes and node ids come from
+		// that display's own UI tree cache.
+		if treeRes, err := b.UITreeForDisplay(cctx, opts.DisplayID, UITreeOptions{}); err == nil && treeRes != nil {
 			uiText = treeRes.Text
 			boxes = make([]imgutil.AnnotationBox, 0, len(treeRes.Nodes))
 			for _, n := range treeRes.Nodes {
@@ -193,11 +200,17 @@ func (b *ShellBackend) ScreenshotWithOptions(ctx context.Context, opts Screensho
 		}
 	}
 
+	// Protected-screen detection MUST inspect the raw frame before ProcessImage draws
+	// Set-of-Mark boxes or the tap crosshair (either would make an all-black frame
+	// non-black and hide FLAG_SECURE protection).
+	protected := imgutil.DetectProtectedScreenImage(srcImg)
+
 	proc, err := imgutil.ProcessImage(srcImg, imgutil.ProcessOptions{
 		TargetWidth: opts.TargetWidth,
 		Quality:     opts.Quality,
 		Crop:        opts.Crop,
 		Annotations: boxes,
+		TapMarker:   opts.TapMarker,
 	})
 	if err != nil {
 		return nil, err
@@ -211,34 +224,37 @@ func (b *ShellBackend) ScreenshotWithOptions(ctx context.Context, opts Screensho
 	}
 
 	return &ScreenshotResult{
-		JPEG:           proc.JPEG,
-		Width:          proc.Width,
-		Height:         proc.Height,
-		OrigWidth:      proc.OrigWidth,
-		OrigHeight:     proc.OrigHeight,
-		CropX:          proc.CropX,
-		CropY:          proc.CropY,
-		CropWidth:      proc.CropWidth,
-		CropHeight:     proc.CropHeight,
-		AnnotatedCount: proc.AnnotatedCount,
-		UITreeText:     uiText,
-		DisplayID:      opts.DisplayID,
-		CaptureMethod:  captureMethod,
-		ElapsedMs:      time.Since(start).Milliseconds(),
+		JPEG:            proc.JPEG,
+		Width:           proc.Width,
+		Height:          proc.Height,
+		OrigWidth:       proc.OrigWidth,
+		OrigHeight:      proc.OrigHeight,
+		CropX:           proc.CropX,
+		CropY:           proc.CropY,
+		CropWidth:       proc.CropWidth,
+		CropHeight:      proc.CropHeight,
+		AnnotatedCount:  proc.AnnotatedCount,
+		TapMarked:       proc.TapMarked,
+		ProtectedScreen: protected.Protected,
+		ProtectedReason: protected.Reason,
+		UITreeText:      uiText,
+		DisplayID:       opts.DisplayID,
+		CaptureMethod:   captureMethod,
+		ElapsedMs:       time.Since(start).Milliseconds(),
 	}, nil
 }
 
 var criticalSystemPackages = map[string]bool{
-	"android":                  true,
-	"com.android.systemui":     true,
-	"com.android.phone":        true,
-	"com.android.settings":     true,
-	"com.miui.home":            true,
-	"com.miui.securitycenter":  true,
-	"com.xiaomi.xmsf":          true,
-	"com.android.launcher":     true,
-	"com.android.launcher3":    true,
-	"com.android.inputmethod":  true,
+	"android":                 true,
+	"com.android.systemui":    true,
+	"com.android.phone":       true,
+	"com.android.settings":    true,
+	"com.miui.home":           true,
+	"com.miui.securitycenter": true,
+	"com.xiaomi.xmsf":         true,
+	"com.android.launcher":    true,
+	"com.android.launcher3":   true,
+	"com.android.inputmethod": true,
 }
 
 func isCriticalSystemPackage(pkg string) bool {
@@ -425,6 +441,7 @@ func (b *ShellBackend) ListNotifications(ctx context.Context, limit int, include
 
 // WaitFor polls the fast in-memory UI tree on device until a target text appears, disappears,
 // foreground package matches, or UI content changes, eliminating repeated remote round trips.
+// opts.DisplayID selects the target display (0 = main screen, >0 = virtual display).
 func (b *ShellBackend) WaitFor(ctx context.Context, opts WaitOptions, isBlocked func() (bool, string)) (*WaitResult, error) {
 	wantText := strings.ToLower(strings.TrimSpace(opts.Text))
 	goneText := strings.ToLower(strings.TrimSpace(opts.GoneText))
@@ -448,6 +465,10 @@ func (b *ShellBackend) WaitFor(ctx context.Context, opts WaitOptions, isBlocked 
 
 	start := time.Now()
 	deadline := start.Add(time.Duration(timeoutMs) * time.Millisecond)
+	displayID := opts.DisplayID
+	if displayID < 0 {
+		displayID = 0
+	}
 	var baselineText string
 	var lastTree *UITreeResult
 	var lastPkg string
@@ -465,7 +486,7 @@ func (b *ShellBackend) WaitFor(ctx context.Context, opts WaitOptions, isBlocked 
 
 		polls++
 		pctx, pcancel := context.WithTimeout(ctx, 2*time.Second)
-		tree, err := b.UITree(pctx, UITreeOptions{})
+		tree, err := b.UITreeForDisplay(pctx, displayID, UITreeOptions{})
 		pcancel()
 
 		curText := ""
@@ -476,7 +497,7 @@ func (b *ShellBackend) WaitFor(ctx context.Context, opts WaitOptions, isBlocked 
 			curPkg = tree.Package
 		}
 		if curPkg == "" && wantPkg != "" {
-			if fg, ferr := b.ForegroundApp(ctx); ferr == nil {
+			if fg, ferr := b.ForegroundAppOnDisplay(ctx, displayID); ferr == nil {
 				curPkg = fg.Package
 			}
 		}

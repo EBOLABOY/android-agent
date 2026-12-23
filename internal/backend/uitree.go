@@ -35,6 +35,8 @@ type UITreeOptions struct {
 	MaxDepth  int `json:"max_depth,omitempty"`
 	MaxNodes  int `json:"max_nodes,omitempty"`
 	MaxTokens int `json:"max_tokens,omitempty"`
+	// DisplayID selects the target display (0 = main screen, >0 = virtual display).
+	DisplayID int `json:"display_id,omitempty"`
 }
 
 // UINode represents a purified, numbered UI element cached in Go for id-based interaction.
@@ -55,6 +57,8 @@ type UINode struct {
 // UITreeResult is returned to MCP / Brain clients after purification and token budgeting.
 type UITreeResult struct {
 	Package      string   `json:"package"`
+	Activity     string   `json:"activity,omitempty"`
+	DisplayID    int      `json:"display_id,omitempty"`
 	ScreenWidth  int      `json:"screen_width,omitempty"`
 	ScreenHeight int      `json:"screen_height,omitempty"`
 	Text         string   `json:"text"`

@@ -3,6 +3,7 @@ package backend
 import (
 	"bufio"
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -10,12 +11,16 @@ import (
 	"math/rand"
 	"os"
 	"os/exec"
-	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
 	"time"
+	"unicode"
 )
+
+// DefaultVDisplayJPEGQuality is the quality requested from VDisplayHelper when the
+// caller does not provide a valid value (1-100).
+const DefaultVDisplayJPEGQuality = 78
 
 // VirtualDisplayInfo describes the currently active hidden offscreen VirtualDisplay.
 type VirtualDisplayInfo struct {
@@ -27,13 +32,15 @@ type VirtualDisplayInfo struct {
 }
 
 type vdisplayResponse struct {
-	OK        bool   `json:"ok"`
-	Error     string `json:"error,omitempty"`
-	DisplayID int    `json:"display_id,omitempty"`
-	Width     int    `json:"w,omitempty"`
-	Height    int    `json:"h,omitempty"`
-	DPI       int    `json:"dpi,omitempty"`
-	Bytes     int    `json:"bytes,omitempty"`
+	OK         bool   `json:"ok"`
+	Error      string `json:"error,omitempty"`
+	DisplayID  int    `json:"display_id,omitempty"`
+	Width      int    `json:"w,omitempty"`
+	Height     int    `json:"h,omitempty"`
+	DPI        int    `json:"dpi,omitempty"`
+	Bytes      int    `json:"bytes,omitempty"`
+	Quality    int    `json:"quality,omitempty"`
+	JPEGBase64 string `json:"jpeg_b64,omitempty"`
 }
 
 type vdisplayManager struct {
@@ -45,7 +52,6 @@ type vdisplayManager struct {
 	stdin  io.WriteCloser
 	stdout *bufio.Reader
 	info   VirtualDisplayInfo
-	jarDir string
 }
 
 func newVDisplayManager(ensureJar func() (string, error)) *vdisplayManager {
@@ -98,7 +104,6 @@ func (m *vdisplayManager) Create(ctx context.Context, width, height, dpi int) (V
 	if err != nil {
 		return VirtualDisplayInfo{}, fmt.Errorf("prepare cliphelper jar: %w", err)
 	}
-	m.jarDir = filepath.Dir(jarPath)
 
 	cmd := m.cmdFactory(jarPath)
 	stdin, err := cmd.StdinPipe()
@@ -149,7 +154,39 @@ func (m *vdisplayManager) Create(ctx context.Context, width, height, dpi int) (V
 	return m.info, nil
 }
 
-func (m *vdisplayManager) CaptureRaw(ctx context.Context, displayID int) ([]byte, error) {
+func normalizeVDisplayQuality(quality int) int {
+	if quality <= 0 || quality > 100 {
+		return DefaultVDisplayJPEGQuality
+	}
+	return quality
+}
+
+// decodeVDisplayJPEG decodes the base64 JPEG payload returned by VDisplayHelper in
+// memory. Whitespace is tolerated so line-wrapped base64 also works.
+func decodeVDisplayJPEG(jpegB64 string) ([]byte, error) {
+	if strings.TrimSpace(jpegB64) == "" {
+		return nil, errors.New("VDisplayHelper capture returned empty jpeg_b64")
+	}
+	compact := strings.Map(func(r rune) rune {
+		if unicode.IsSpace(r) {
+			return -1
+		}
+		return r
+	}, jpegB64)
+	raw, err := base64.StdEncoding.DecodeString(compact)
+	if err != nil {
+		return nil, fmt.Errorf("decode virtual display jpeg_b64: %w", err)
+	}
+	if len(raw) < 2 || raw[0] != 0xFF || raw[1] != 0xD8 {
+		return nil, fmt.Errorf("VDisplayHelper capture returned invalid JPEG payload (%d bytes)", len(raw))
+	}
+	return raw, nil
+}
+
+// CaptureJPEG captures the active virtual display and returns JPEG bytes decoded from
+// VDisplayHelper's in-memory base64 payload ({"cmd":"capture","quality":q} ->
+// {"ok":true,"w":..,"h":..,"quality":..,"jpeg_b64":".."}). No temp files are used.
+func (m *vdisplayManager) CaptureJPEG(ctx context.Context, displayID, quality int) ([]byte, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
@@ -160,28 +197,81 @@ func (m *vdisplayManager) CaptureRaw(ctx context.Context, displayID int) ([]byte
 		return nil, fmt.Errorf("requested display_id=%d does not match active virtual display_id=%d", displayID, m.info.DisplayID)
 	}
 
-	frameDir := m.jarDir
-	if frameDir == "" {
-		frameDir = "/data/local/tmp/.ag_cache"
-	}
-	framePath := filepath.Join(frameDir, "vd_frame.raw")
-	defer os.Remove(framePath)
-
+	q := normalizeVDisplayQuality(quality)
 	resp, err := m.roundTripLocked(ctx, map[string]any{
-		"cmd":  "capture",
-		"path": framePath,
+		"cmd":     "capture",
+		"quality": q,
 	})
 	if err != nil {
 		return nil, err
 	}
 	if !resp.OK {
-		return nil, errors.New(resp.Error)
+		msg := resp.Error
+		if msg == "" {
+			msg = "VDisplayHelper capture returned ok=false"
+		}
+		return nil, errors.New(msg)
 	}
-	raw, err := os.ReadFile(framePath)
+	jpegBytes, err := decodeVDisplayJPEG(resp.JPEGBase64)
 	if err != nil {
-		return nil, fmt.Errorf("read virtual display frame: %w", err)
+		return nil, err
 	}
-	return raw, nil
+	return jpegBytes, nil
+}
+
+// Tap injects a tap on the active virtual display via VDisplayHelper's persistent
+// InputManager path. Callers must fall back to `cmd input -d` when this errors.
+func (m *vdisplayManager) Tap(ctx context.Context, displayID, x, y int) error {
+	return m.input(ctx, displayID, map[string]any{"action": "tap", "x": x, "y": y})
+}
+
+// Swipe injects a swipe on the active virtual display via VDisplayHelper.
+func (m *vdisplayManager) Swipe(ctx context.Context, displayID, x1, y1, x2, y2, durationMs int) error {
+	return m.input(ctx, displayID, map[string]any{
+		"action":      "swipe",
+		"x1":          x1,
+		"y1":          y1,
+		"x2":          x2,
+		"y2":          y2,
+		"duration_ms": durationMs,
+	})
+}
+
+// Key injects a key event on the active virtual display via VDisplayHelper.
+func (m *vdisplayManager) Key(ctx context.Context, displayID int, keycode string) error {
+	return m.input(ctx, displayID, map[string]any{"action": "key", "keycode": keycode})
+}
+
+// input round-trips a {"cmd":"input","action":...} request to VDisplayHelper.
+// Any failure (not active, wrong display, ok=false, malformed reply) is returned so
+// the ShellBackend can fall back to `/system/bin/cmd input -d`.
+func (m *vdisplayManager) input(ctx context.Context, displayID int, fields map[string]any) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	if !m.info.Active || m.cmd == nil || m.stdin == nil {
+		return errors.New("no active virtual display")
+	}
+	if displayID <= 0 || displayID != m.info.DisplayID {
+		return fmt.Errorf("requested display_id=%d does not match active virtual display_id=%d", displayID, m.info.DisplayID)
+	}
+	payload := make(map[string]any, len(fields)+1)
+	for k, v := range fields {
+		payload[k] = v
+	}
+	payload["cmd"] = "input"
+
+	resp, err := m.roundTripLocked(ctx, payload)
+	if err != nil {
+		return err
+	}
+	if !resp.OK {
+		if resp.Error != "" {
+			return errors.New(resp.Error)
+		}
+		return errors.New("VDisplayHelper input returned ok=false")
+	}
+	return nil
 }
 
 func (m *vdisplayManager) Destroy(ctx context.Context) error {
@@ -231,10 +321,6 @@ func (m *vdisplayManager) stopLocked() {
 		m.cmd = nil
 	}
 	m.stdout = nil
-	if m.jarDir != "" {
-		_ = os.Remove(filepath.Join(m.jarDir, "vd_frame.raw"))
-		_ = os.Remove(filepath.Join(m.jarDir, "vd_frame.raw.tmp"))
-	}
 	m.info = VirtualDisplayInfo{}
 }
 
@@ -277,14 +363,36 @@ func (m *vdisplayManager) roundTripLocked(ctx context.Context, payload map[strin
 
 // CreateVirtualDisplay creates an isolated offscreen virtual display on demand.
 func (b *ShellBackend) CreateVirtualDisplay(ctx context.Context, width, height, dpi int) (VirtualDisplayInfo, error) {
+	old := b.VirtualDisplayStatus()
 	cctx, cancel := b.withTimeout(ctx)
 	defer cancel()
-	return b.vdisp.Create(cctx, width, height, dpi)
+	info, err := b.vdisp.Create(cctx, width, height, dpi)
+	if err != nil {
+		return info, err
+	}
+	// A replaced virtual display (different id or newly recreated with other specs)
+	// has a brand-new UI: drop stale per-display node ids and restore the audio appops
+	// of packages that were managed on the previous display.
+	replaced := old.Active && old.DisplayID > 0 &&
+		(old.DisplayID != info.DisplayID || old.Width != info.Width || old.Height != info.Height || old.DPI != info.DPI)
+	if replaced {
+		b.restoreVDisplayPolicy()
+		b.invalidateUICache(old.DisplayID)
+	}
+	return info, nil
 }
 
 // DestroyVirtualDisplay releases the active offscreen virtual display and cleans up its helper process.
 func (b *ShellBackend) DestroyVirtualDisplay(ctx context.Context) error {
-	return b.vdisp.Destroy(ctx)
+	st := b.VirtualDisplayStatus()
+	err := b.vdisp.Destroy(ctx)
+	// Restore audio appops for packages that were muted while on the virtual display
+	// and clear the persistent state. Best effort: never mask the Destroy result.
+	b.restoreVDisplayPolicy()
+	if st.DisplayID > 0 {
+		b.invalidateUICache(st.DisplayID)
+	}
+	return err
 }
 
 // VirtualDisplayStatus returns metadata about the active offscreen virtual display, if any.
@@ -302,8 +410,19 @@ func (b *ShellBackend) TapOnDisplay(ctx context.Context, displayID, x, y int) er
 	}
 	cctx, cancel := b.withTimeout(ctx)
 	defer cancel()
+	var helperErr error
+	if b.vdisp != nil {
+		if err := b.vdisp.Tap(cctx, displayID, x, y); err == nil {
+			return nil
+		} else {
+			helperErr = err
+		}
+	}
 	out, err := exec.CommandContext(cctx, "/system/bin/cmd", "input", "-d", strconv.Itoa(displayID), "tap", strconv.Itoa(x), strconv.Itoa(y)).CombinedOutput()
 	if err != nil {
+		if helperErr != nil {
+			return fmt.Errorf("input -d %d tap failed: %w (%s); VDisplayHelper input failed: %v", displayID, err, strings.TrimSpace(string(out)), helperErr)
+		}
 		return fmt.Errorf("input -d %d tap failed: %w (%s)", displayID, err, strings.TrimSpace(string(out)))
 	}
 	return nil
@@ -349,15 +468,41 @@ func (b *ShellBackend) SwipeOnDisplay(ctx context.Context, displayID, x1, y1, x2
 	}
 	cctx, cancel := b.withTimeout(ctx)
 	defer cancel()
+	var helperErr error
+	if b.vdisp != nil {
+		if err := b.vdisp.Swipe(cctx, displayID, x1, y1, x2, y2, durationMs); err == nil {
+			return nil
+		} else {
+			helperErr = err
+		}
+	}
 	out, err := exec.CommandContext(cctx, "/system/bin/cmd", "input", "-d", strconv.Itoa(displayID), "swipe",
 		strconv.Itoa(x1), strconv.Itoa(y1),
 		strconv.Itoa(x2), strconv.Itoa(y2),
 		strconv.Itoa(durationMs),
 	).CombinedOutput()
 	if err != nil {
+		if helperErr != nil {
+			return fmt.Errorf("input -d %d swipe failed: %w (%s); VDisplayHelper input failed: %v", displayID, err, strings.TrimSpace(string(out)), helperErr)
+		}
 		return fmt.Errorf("input -d %d swipe failed: %w (%s)", displayID, err, strings.TrimSpace(string(out)))
 	}
 	return nil
+}
+
+// normalizeDisplayKeycode maps friendly names/numeric keycodes to the canonical
+// KEYCODE_* form expected by VDisplayHelper. Numeric codes are returned unchanged.
+func normalizeDisplayKeycode(keycode string) string {
+	key := strings.ToUpper(strings.TrimSpace(keycode))
+	if mapped, ok := friendlyKeycodes[key]; ok {
+		return mapped
+	}
+	if !strings.HasPrefix(key, "KEYCODE_") {
+		if _, err := strconv.Atoi(key); err != nil {
+			key = "KEYCODE_" + key
+		}
+	}
+	return key
 }
 
 // KeyEventOnDisplay sends an Android keyevent targeted to displayID.
@@ -365,18 +510,24 @@ func (b *ShellBackend) KeyEventOnDisplay(ctx context.Context, displayID int, key
 	if displayID <= 0 {
 		return b.KeyEvent(ctx, keycode)
 	}
-	key := strings.ToUpper(strings.TrimSpace(keycode))
-	if mapped, ok := friendlyKeycodes[key]; ok {
-		key = mapped
-	} else if !strings.HasPrefix(key, "KEYCODE_") {
-		if _, err := strconv.Atoi(key); err != nil {
-			key = "KEYCODE_" + key
-		}
-	}
+	key := normalizeDisplayKeycode(keycode)
 	cctx, cancel := b.withTimeout(ctx)
 	defer cancel()
+	var helperErr error
+	// VDisplayHelper only understands symbolic keycodes (KEYCODE_*); numeric keycodes
+	// go straight to the `cmd input -d` fallback.
+	if b.vdisp != nil && strings.HasPrefix(key, "KEYCODE_") && safeKeycodeRe.MatchString(key) {
+		if err := b.vdisp.Key(cctx, displayID, key); err == nil {
+			return nil
+		} else {
+			helperErr = err
+		}
+	}
 	out, err := exec.CommandContext(cctx, "/system/bin/cmd", "input", "-d", strconv.Itoa(displayID), "keyevent", key).CombinedOutput()
 	if err != nil {
+		if helperErr != nil {
+			return fmt.Errorf("input -d %d keyevent %s failed: %w (%s); VDisplayHelper input failed: %v", displayID, key, err, strings.TrimSpace(string(out)), helperErr)
+		}
 		return fmt.Errorf("input -d %d keyevent %s failed: %w (%s)", displayID, key, err, strings.TrimSpace(string(out)))
 	}
 	return nil
@@ -386,6 +537,9 @@ func (b *ShellBackend) KeyEventOnDisplay(ctx context.Context, displayID int, key
 func (b *ShellBackend) InputTextOnDisplay(ctx context.Context, displayID int, text, method string, submit bool) (string, error) {
 	if displayID <= 0 {
 		return b.InputText(ctx, text, method, submit)
+	}
+	if text == "" {
+		return "", errors.New("text is required")
 	}
 	cctx, cancel := b.withTimeout(ctx)
 	defer cancel()
@@ -403,10 +557,9 @@ func (b *ShellBackend) InputTextOnDisplay(ctx context.Context, displayID int, te
 		}
 		used = "input-text-display"
 	} else {
-		if err := b.SetClipboard(cctx, text); err != nil {
-			return "", err
-		}
-		if err := b.KeyEventOnDisplay(cctx, displayID, "PASTE"); err != nil {
+		if err := b.pasteViaClipboard(cctx, text, func(pctx context.Context) error {
+			return b.KeyEventOnDisplay(pctx, displayID, "PASTE")
+		}); err != nil {
 			return "", err
 		}
 	}
@@ -452,6 +605,10 @@ func (b *ShellBackend) LaunchAppOnDisplay(ctx context.Context, pkg string, displ
 	if startErr != nil {
 		return fmt.Errorf("am start --display %d %s failed: %w (%s)", displayID, pkg, startErr, strings.TrimSpace(string(startOut)))
 	}
+	// Best-effort vdisplay policy: record the managed package, mute its audio via
+	// appops and move tasks that Android overflowed onto display 0 back to displayID.
+	// Policy failures must never fail the launch itself.
+	b.applyVDisplayPolicy(ctx, pkg, displayID)
 	return nil
 }
 
@@ -478,7 +635,35 @@ func (b *ShellBackend) OpenDeepLinkOnDisplay(ctx context.Context, uri, pkg strin
 	if err != nil {
 		return fmt.Errorf("open deeplink on display %d failed: %w (%s)", displayID, err, strings.TrimSpace(string(out)))
 	}
+	targetPkg := strings.TrimSpace(pkg)
+	if targetPkg == "" {
+		// The intent did not name a package. Resolve the VIEW intent's component
+		// deterministically instead of guessing from the (possibly stale) foreground,
+		// so the vdisplay policy still covers the target app.
+		targetPkg = resolveDeepLinkPackage(cctx, uri)
+	}
+	if targetPkg != "" && safePkgRe.MatchString(targetPkg) {
+		b.applyVDisplayPolicy(ctx, targetPkg, displayID)
+	}
 	return nil
+}
+
+// resolveDeepLinkPackage asks PackageManager which component handles a VIEW intent
+// and returns its package name, or "" when it cannot be resolved.
+func resolveDeepLinkPackage(ctx context.Context, uri string) string {
+	out, err := exec.CommandContext(ctx, "/system/bin/cmd", "package", "resolve-activity", "--brief",
+		"-a", "android.intent.action.VIEW", "-d", uri).Output()
+	if err != nil {
+		return ""
+	}
+	lines := strings.Split(strings.TrimSpace(string(out)), "\n")
+	for i := len(lines) - 1; i >= 0; i-- {
+		line := strings.TrimSpace(lines[i])
+		if idx := strings.Index(line, "/"); idx > 0 && !strings.Contains(line, " ") {
+			return line[:idx]
+		}
+	}
+	return ""
 }
 
 func parseForegroundForDisplay(activitiesDump string, displayID int) (ForegroundInfo, bool) {

@@ -32,7 +32,7 @@ func Default() *Config {
 		ListenAddr:            "127.0.0.1:8765",
 		BearerToken:           "",
 		ScreenshotWidth:       720,
-		ScreenshotJPEGQuality: 70,
+		ScreenshotJPEGQuality: 78,
 		GuardPackages:         []string{"com.tencent.tmgp.sgame"},
 		GuardPollIntervalMs:   2000,
 		GuardResumeGraceMs:    3000,

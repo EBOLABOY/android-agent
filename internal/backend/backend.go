@@ -12,6 +12,9 @@ type ScreenshotOptions struct {
 	Crop        *imgutil.CropRect
 	Annotate    bool
 	DisplayID   int
+	// TapMarker, when non-nil, draws a small crosshair at the last tap position
+	// (in original display coordinates) on the final screenshot.
+	TapMarker *imgutil.TapMarker
 }
 
 type ScreenshotResult struct {
@@ -25,10 +28,16 @@ type ScreenshotResult struct {
 	CropWidth      int
 	CropHeight     int
 	AnnotatedCount int
-	UITreeText     string
-	DisplayID      int
-	CaptureMethod  string
-	ElapsedMs      int64
+	TapMarked      bool
+	// ProtectedScreen is true when the raw captured frame (BEFORE annotations or the
+	// tap marker are drawn) is entirely black / a secure surface. Callers should stop
+	// automation and ask the user to take over.
+	ProtectedScreen bool
+	ProtectedReason string
+	UITreeText      string
+	DisplayID       int
+	CaptureMethod   string
+	ElapsedMs       int64
 }
 
 type ForegroundInfo struct {
@@ -68,6 +77,8 @@ type WaitOptions struct {
 	UIChanged bool
 	TimeoutMs int
 	PollMs    int
+	// DisplayID selects the target display (0 = main screen, >0 = virtual display).
+	DisplayID int
 }
 
 type WaitResult struct {
@@ -77,6 +88,26 @@ type WaitResult struct {
 	Polls     int           `json:"polls"`
 	Package   string        `json:"package,omitempty"`
 	UITree    *UITreeResult `json:"-"`
+}
+
+// DisplayUITreeBackend is an optional capability for backends that can traverse
+// and tap UI nodes on a specific display (0 = main screen, >0 = virtual display).
+// It is intentionally separate from DeviceBackend so existing fakes keep compiling.
+type DisplayUITreeBackend interface {
+	UITreeForDisplay(ctx context.Context, displayID int, opts UITreeOptions) (*UITreeResult, error)
+	TapNodeForDisplay(ctx context.Context, displayID, id int) (*UINode, int, int, error)
+}
+
+// DisplayScrollBackend is an optional capability for backends that can scroll a
+// cached node on a specific display (0 = main screen, >0 = virtual display).
+type DisplayScrollBackend interface {
+	ScrollNodeForDisplay(ctx context.Context, displayID, id int, direction string, distance float64, durationMs int) ([4]int, [4]int, error)
+}
+
+// InputTextVerifier is an optional capability for backends that can verify text
+// actually landed in a UI node after input (e.g. after clipboard paste settled).
+type InputTextVerifier interface {
+	VerifyInputTextOnDisplay(ctx context.Context, displayID, nodeID int, expected string) (verified bool, actual string)
 }
 
 // DeviceBackend abstracts low-level Android operations so the MCP scaffold stays decoupled from OS mechanics.

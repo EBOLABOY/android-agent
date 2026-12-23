@@ -22,26 +22,37 @@ type CropRect struct {
 	X1, Y1, X2, Y2 int
 }
 
+// TapMarker defines a physical-coordinate tap location to highlight with a light red
+// crosshair on the processed screenshot. Coordinates are in the original image space,
+// before crop/resize; Visible=false disables drawing (and leaves output unchanged).
+type TapMarker struct {
+	X       int
+	Y       int
+	Visible bool
+}
+
 // ProcessOptions controls optional cropping, Set-of-Mark overlay, resizing, and JPEG encoding.
 type ProcessOptions struct {
 	TargetWidth int
 	Quality     int
 	Crop        *CropRect
 	Annotations []AnnotationBox
+	TapMarker   *TapMarker
 }
 
 // ProcessedImage contains the encoded JPEG and coordinate mapping metadata.
 type ProcessedImage struct {
-	JPEG            []byte
-	OrigWidth       int
-	OrigHeight      int
-	CropX           int
-	CropY           int
-	CropWidth       int
-	CropHeight      int
-	Width           int
-	Height          int
-	AnnotatedCount  int
+	JPEG           []byte
+	OrigWidth      int
+	OrigHeight     int
+	CropX          int
+	CropY          int
+	CropWidth      int
+	CropHeight     int
+	Width          int
+	Height         int
+	AnnotatedCount int
+	TapMarked      bool
 }
 
 // High-contrast colorblind-friendly palette for Set-of-Mark boxes.
@@ -53,6 +64,14 @@ var somPalette = []color.RGBA{
 	{R: 168, G: 85, B: 247, A: 255}, // purple
 	{R: 236, G: 72, B: 153, A: 255}, // pink
 }
+
+const (
+	tapMarkerArm       = 12
+	tapMarkerThickness = 2
+)
+
+// tapMarkerColor is a light red, distinct from the darker red in somPalette.
+var tapMarkerColor = color.RGBA{R: 255, G: 100, B: 100, A: 255}
 
 // 5x7 pixel bitmap font for ASCII digits '0'..'9' (each row is 5 bits MSB..LSB).
 var digitFont5x7 = [10][7]uint8{
@@ -107,9 +126,13 @@ func ProcessImage(src image.Image, opts ProcessOptions) (*ProcessedImage, error)
 		}
 	}
 
+	scaleX := float64(dstW) / float64(cropW)
+	scaleY := float64(dstH) / float64(cropH)
+	drawMarker := opts.TapMarker != nil && opts.TapMarker.Visible
+
 	var outImg image.Image
 	if dstW == cropW && dstH == cropH {
-		if len(opts.Annotations) > 0 {
+		if len(opts.Annotations) > 0 || drawMarker {
 			outImg = cloneToRGBA(workImg)
 		} else {
 			outImg = workImg
@@ -119,15 +142,24 @@ func ProcessImage(src image.Image, opts ProcessOptions) (*ProcessedImage, error)
 	}
 
 	annotated := 0
+	tapMarked := false
 	if len(opts.Annotations) > 0 {
 		rgba, ok := outImg.(*image.RGBA)
 		if !ok {
 			rgba = cloneToRGBA(outImg)
 			outImg = rgba
 		}
-		sx := float64(dstW) / float64(cropW)
-		sy := float64(dstH) / float64(cropH)
-		annotated = DrawAnnotations(rgba, opts.Annotations, cropX, cropY, sx, sy)
+		annotated = DrawAnnotations(rgba, opts.Annotations, cropX, cropY, scaleX, scaleY)
+	}
+	// The tap marker is drawn last so the crosshair stays visible on top of any
+	// Set-of-Mark boxes/badges, after crop and resize mapping.
+	if drawMarker {
+		rgba, ok := outImg.(*image.RGBA)
+		if !ok {
+			rgba = cloneToRGBA(outImg)
+			outImg = rgba
+		}
+		tapMarked = drawTapMarker(rgba, opts.TapMarker, cropX, cropY, cropW, cropH, scaleX, scaleY)
 	}
 
 	var buf bytes.Buffer
@@ -146,7 +178,41 @@ func ProcessImage(src image.Image, opts ProcessOptions) (*ProcessedImage, error)
 		Width:          dstW,
 		Height:         dstH,
 		AnnotatedCount: annotated,
+		TapMarked:      tapMarked,
 	}, nil
+}
+
+// drawTapMarker maps a physical-coordinate TapMarker into dst (respecting crop and scale)
+// and draws a short light red crosshair. It returns false without modifying dst when the
+// marker is invisible or lies outside the current crop.
+func drawTapMarker(dst *image.RGBA, marker *TapMarker, cropX, cropY, cropW, cropH int, scaleX, scaleY float64) bool {
+	if dst == nil || marker == nil || !marker.Visible || cropW <= 0 || cropH <= 0 {
+		return false
+	}
+	// Reject points outside the physical crop before rounding; otherwise a coordinate just
+	// outside the crop could round onto the first/last output pixel and falsely draw.
+	if marker.X < cropX || marker.X >= cropX+cropW || marker.Y < cropY || marker.Y >= cropY+cropH {
+		return false
+	}
+	b := dst.Bounds()
+	w, h := b.Dx(), b.Dy()
+	if w <= 0 || h <= 0 {
+		return false
+	}
+	mx := int(math.Round(float64(marker.X-cropX) * scaleX))
+	my := int(math.Round(float64(marker.Y-cropY) * scaleY))
+	mx = clampCoord(mx, 0, w-1)
+	my = clampCoord(my, 0, h-1)
+	drawTapCrosshair(dst, b.Min.X+mx, b.Min.Y+my)
+	return true
+}
+
+// drawTapCrosshair renders a short, light red crosshair centered near (x, y).
+func drawTapCrosshair(img *image.RGBA, x, y int) {
+	for t := 0; t < tapMarkerThickness; t++ {
+		drawHLine(img, x-tapMarkerArm, x+tapMarkerArm+tapMarkerThickness-1, y+t, tapMarkerColor)
+		drawVLine(img, x+t, y-tapMarkerArm, y+tapMarkerArm+tapMarkerThickness-1, tapMarkerColor)
+	}
 }
 
 // DrawAnnotations renders Set-of-Mark bounding boxes and numeric badges directly into dst.

@@ -43,6 +43,11 @@ type fakeBackend struct {
 	shotOrigH        int
 	microKernelStops int
 	cachedNodes      map[int]backend.UINode
+	rotation         int
+	uiTreeDelay      time.Duration
+	tapDelay         time.Duration
+	customTree       *backend.UITreeResult
+	blackShot        bool
 }
 
 func (f *fakeBackend) Name() string { return "fake-test-backend" }
@@ -52,38 +57,50 @@ func (f *fakeBackend) ScreenInfo(_ context.Context) (backend.ScreenInfo, error) 
 func (f *fakeBackend) Screenshot(_ context.Context, targetWidth, quality int) (*backend.ScreenshotResult, error) {
 	f.mu.Lock()
 	origW, origH := f.shotOrigW, f.shotOrigH
+	black := f.blackShot
 	f.mu.Unlock()
 	if origW <= 0 || origH <= 0 {
 		origW, origH = 1080, 2400
 	}
 	img := image.NewRGBA(image.Rect(0, 0, origW, origH))
-	for y := 0; y < 100 && y < origH; y++ {
-		for x := 0; x < 100 && x < origW; x++ {
-			img.SetRGBA(x, y, color.RGBA{R: 20, G: 180, B: 90, A: 255})
+	if !black {
+		for y := 0; y < 100 && y < origH; y++ {
+			for x := 0; x < 100 && x < origW; x++ {
+				img.SetRGBA(x, y, color.RGBA{R: 20, G: 180, B: 90, A: 255})
+			}
 		}
 	}
 	c, err := imgutil.CompressImage(img, targetWidth, quality)
 	if err != nil {
 		return nil, err
 	}
+	protected := imgutil.DetectProtectedScreenImage(img)
 	return &backend.ScreenshotResult{
-		JPEG:          c.JPEG,
-		Width:         c.Width,
-		Height:        c.Height,
-		OrigWidth:     c.OrigWidth,
-		OrigHeight:    c.OrigHeight,
-		CaptureMethod: "fake",
-		ElapsedMs:     5,
+		JPEG:            c.JPEG,
+		Width:           c.Width,
+		Height:          c.Height,
+		OrigWidth:       c.OrigWidth,
+		OrigHeight:      c.OrigHeight,
+		CaptureMethod:   "fake",
+		ElapsedMs:       5,
+		ProtectedScreen: protected.Protected,
 	}, nil
 }
 func (f *fakeBackend) DeviceState(_ context.Context) backend.DeviceState {
+	f.mu.Lock()
+	rotation := f.rotation
+	f.mu.Unlock()
+	orientation := "portrait"
+	if rotation == 1 || rotation == 3 {
+		orientation = "landscape"
+	}
 	return backend.DeviceState{
 		BatteryPercent: 85,
 		BatteryStatus:  "Discharging",
 		BatteryTempC:   32.5,
 		ScreenOn:       true,
-		Rotation:       0,
-		Orientation:    "portrait",
+		Rotation:       rotation,
+		Orientation:    orientation,
 		WifiUp:         true,
 	}
 }
@@ -91,6 +108,7 @@ func (f *fakeBackend) ScreenshotWithOptions(_ context.Context, opts backend.Scre
 	f.mu.Lock()
 	origW, origH := f.shotOrigW, f.shotOrigH
 	vd := f.vdisp
+	black := f.blackShot
 	f.mu.Unlock()
 	if opts.DisplayID > 0 && vd.Active && vd.DisplayID == opts.DisplayID {
 		origW, origH = vd.Width, vd.Height
@@ -99,9 +117,11 @@ func (f *fakeBackend) ScreenshotWithOptions(_ context.Context, opts backend.Scre
 		origW, origH = 1080, 2400
 	}
 	img := image.NewRGBA(image.Rect(0, 0, origW, origH))
-	for y := 0; y < 100 && y < origH; y++ {
-		for x := 0; x < 100 && x < origW; x++ {
-			img.SetRGBA(x, y, color.RGBA{R: 20, G: 180, B: 90, A: 255})
+	if !black {
+		for y := 0; y < 100 && y < origH; y++ {
+			for x := 0; x < 100 && x < origW; x++ {
+				img.SetRGBA(x, y, color.RGBA{R: 20, G: 180, B: 90, A: 255})
+			}
 		}
 	}
 	var boxes []imgutil.AnnotationBox
@@ -115,25 +135,29 @@ func (f *fakeBackend) ScreenshotWithOptions(_ context.Context, opts backend.Scre
 		Quality:     opts.Quality,
 		Crop:        opts.Crop,
 		Annotations: boxes,
+		TapMarker:   opts.TapMarker,
 	})
 	if err != nil {
 		return nil, err
 	}
+	protected := imgutil.DetectProtectedScreenImage(img)
 	return &backend.ScreenshotResult{
-		JPEG:           p.JPEG,
-		Width:          p.Width,
-		Height:         p.Height,
-		OrigWidth:      p.OrigWidth,
-		OrigHeight:     p.OrigHeight,
-		CropX:          p.CropX,
-		CropY:          p.CropY,
-		CropWidth:      p.CropWidth,
-		CropHeight:     p.CropHeight,
-		AnnotatedCount: p.AnnotatedCount,
-		UITreeText:     uiText,
-		DisplayID:      opts.DisplayID,
-		CaptureMethod:  "fake",
-		ElapsedMs:      5,
+		JPEG:            p.JPEG,
+		Width:           p.Width,
+		Height:          p.Height,
+		OrigWidth:       p.OrigWidth,
+		OrigHeight:      p.OrigHeight,
+		CropX:           p.CropX,
+		CropY:           p.CropY,
+		CropWidth:       p.CropWidth,
+		CropHeight:      p.CropHeight,
+		AnnotatedCount:  p.AnnotatedCount,
+		TapMarked:       p.TapMarked,
+		UITreeText:      uiText,
+		DisplayID:       opts.DisplayID,
+		CaptureMethod:   "fake",
+		ElapsedMs:       5,
+		ProtectedScreen: protected.Protected,
 	}, nil
 }
 func (f *fakeBackend) CreateVirtualDisplay(_ context.Context, w, h, dpi int) (backend.VirtualDisplayInfo, error) {
@@ -154,6 +178,12 @@ func (f *fakeBackend) VirtualDisplayStatus() backend.VirtualDisplayInfo {
 	return f.vdisp
 }
 func (f *fakeBackend) TapOnDisplay(_ context.Context, displayID, x, y int) error {
+	f.mu.Lock()
+	delay := f.tapDelay
+	f.mu.Unlock()
+	if delay > 0 {
+		time.Sleep(delay)
+	}
 	f.mu.Lock()
 	f.lastDisplayID = displayID
 	f.lastTap = [2]int{x, y}
@@ -329,16 +359,68 @@ func (f *fakeBackend) PostNotification(_ context.Context, tag, title, text strin
 }
 func (f *fakeBackend) UITree(_ context.Context, _ backend.UITreeOptions) (*backend.UITreeResult, error) {
 	f.mu.Lock()
+	delay := f.uiTreeDelay
+	custom := f.customTree
+	f.mu.Unlock()
+	if delay > 0 {
+		time.Sleep(delay)
+	}
+	if custom != nil {
+		copyRes := *custom
+		return &copyRes, nil
+	}
+	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.cachedNodes = map[int]backend.UINode{
 		1: {ID: 1, Type: "Button", Label: "确认", Bounds: [4]int{100, 200, 300, 280}},
 		2: {ID: 2, Type: "EditText", Label: "搜索", Bounds: [4]int{50, 100, 950, 180}},
 	}
+	nodes := []backend.UINode{f.cachedNodes[1], f.cachedNodes[2]}
 	return &backend.UITreeResult{
-		Text:      "[1] Button: 确认\n[2] EditText: 搜索",
-		RawCount:  12,
-		ElapsedMs: 18,
+		Package:      "com.microsoft.emmx",
+		Activity:     ".Main",
+		Text:         "[1] Button: 确认\n[2] EditText: 搜索",
+		Nodes:        nodes,
+		NodeCount:    len(nodes),
+		RawCount:     12,
+		ElapsedMs:    18,
+		ScreenWidth:  1080,
+		ScreenHeight: 2400,
 	}, nil
+}
+
+func (f *fakeBackend) UITreeForDisplay(ctx context.Context, displayID int, opts backend.UITreeOptions) (*backend.UITreeResult, error) {
+	res, err := f.UITree(ctx, opts)
+	if err == nil && res != nil {
+		res.DisplayID = displayID
+	}
+	return res, err
+}
+
+func (f *fakeBackend) TapNodeForDisplay(ctx context.Context, displayID, id int) (*backend.UINode, int, int, error) {
+	n, x, y, err := f.TapNode(ctx, id)
+	if err == nil {
+		f.mu.Lock()
+		f.lastDisplayID = displayID
+		f.mu.Unlock()
+	}
+	return n, x, y, err
+}
+
+func (f *fakeBackend) ScrollNodeForDisplay(ctx context.Context, displayID, id int, direction string, distance float64, durationMs int) ([4]int, [4]int, error) {
+	b, s, err := f.ScrollNode(ctx, id, direction, distance, durationMs)
+	if err == nil {
+		f.mu.Lock()
+		f.lastDisplayID = displayID
+		f.mu.Unlock()
+	}
+	return b, s, err
+}
+
+func (f *fakeBackend) VerifyInputTextOnDisplay(_ context.Context, _, _ int, expected string) (bool, string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.lastText == expected, f.lastText
 }
 func (f *fakeBackend) TapNode(_ context.Context, id int) (*backend.UINode, int, int, error) {
 	f.mu.Lock()
@@ -377,6 +459,10 @@ func (d *fakeDetector) DetectGuardedForeground(_ context.Context, _ []string) (s
 }
 
 func newTestServer(t *testing.T) (*Server, *fakeBackend, *fakeDetector, *httptest.Server) {
+	return newTestServerWithProfile(t, "")
+}
+
+func newTestServerWithProfile(t *testing.T, profile string) (*Server, *fakeBackend, *fakeDetector, *httptest.Server) {
 	t.Helper()
 	cfg := config.Default()
 	cfg.ListenAddr = "127.0.0.1:0"
@@ -394,7 +480,7 @@ func newTestServer(t *testing.T) (*Server, *fakeBackend, *fakeDetector, *httptes
 		Detector:      det,
 	})
 	cdpCli := cdp.NewClient("nonexistent_test_cdp_socket_xyz")
-	srv := NewServer(cfg, be, g, cdpCli, nil)
+	srv := NewServer(cfg, be, g, cdpCli, nil, profile)
 	ts := httptest.NewServer(srv.handler)
 	t.Cleanup(func() {
 		ts.Close()
@@ -585,7 +671,7 @@ func TestMCPScaffoldLifecycleAndPureTools(t *testing.T) {
 		"jsonrpc": "2.0",
 		"id":      5,
 		"method":  "tools/call",
-		"params":  map[string]any{"name": "phone_ui_tree"},
+		"params":  map[string]any{"name": "phone_ui_tree", "arguments": map[string]any{"full": true}},
 	})
 	if !strings.Contains(string(body), "[2] EditText: 搜索") {
 		t.Fatalf("unexpected ui_tree response: %s", string(body))
@@ -854,5 +940,373 @@ func TestVirtualDisplayCDPAutoThaw(t *testing.T) {
 	}
 	if pid := cdp.ExtractFrozenPID(frozenErr); pid != 999999 {
 		t.Fatalf("expected ExtractFrozenPID=999999, got %d", pid)
+	}
+}
+
+type toolEnvelope struct {
+	Result struct {
+		Content []map[string]any `json:"content"`
+		IsError bool             `json:"isError"`
+	} `json:"result"`
+}
+
+func decodeToolEnvelope(t *testing.T, body []byte) toolEnvelope {
+	t.Helper()
+	var env toolEnvelope
+	if err := json.Unmarshal(body, &env); err != nil {
+		t.Fatalf("decode tool envelope: %v (%s)", err, string(body))
+	}
+	return env
+}
+
+func textMeta(t *testing.T, env toolEnvelope) map[string]any {
+	t.Helper()
+	for _, block := range env.Result.Content {
+		if block["type"] != "text" {
+			continue
+		}
+		text, _ := block["text"].(string)
+		var meta map[string]any
+		if json.Unmarshal([]byte(text), &meta) == nil {
+			return meta
+		}
+	}
+	t.Fatalf("no JSON text metadata block found in %+v", env.Result.Content)
+	return nil
+}
+
+func callToolInTest(t *testing.T, ts *httptest.Server, tok string, id int, name string, args map[string]any) (toolEnvelope, []byte) {
+	t.Helper()
+	_, body := postMCP(t, ts, tok, "", map[string]any{
+		"jsonrpc": "2.0",
+		"id":      id,
+		"method":  "tools/call",
+		"params":  map[string]any{"name": name, "arguments": args},
+	})
+	return decodeToolEnvelope(t, body), body
+}
+
+func TestNorm1000CoordinatesAllDisplaysAndTapMarker(t *testing.T) {
+	_, be, _, ts := newTestServer(t)
+	tok := "test-secret-token-123456"
+
+	// Default coord_space is norm1000: 500,500 on 1080x2400 => 540,1200.
+	env, body := callToolInTest(t, ts, tok, 1, "phone_tap", map[string]any{"x": 500, "y": 500, "return_state": "none"})
+	if env.Result.IsError {
+		t.Fatalf("norm1000 tap failed: %s", body)
+	}
+	be.mu.Lock()
+	got := be.lastTap
+	be.mu.Unlock()
+	if got != [2]int{540, 1200} {
+		t.Fatalf("portrait norm1000 tap = %v, want [540 1200]", got)
+	}
+
+	// phone_screenshot marks the latest tap by default and reports it.
+	env, body = callToolInTest(t, ts, tok, 2, "phone_screenshot", map[string]any{"width": 360})
+	if env.Result.IsError {
+		t.Fatalf("screenshot with marker failed: %s", body)
+	}
+	meta := textMeta(t, env)
+	if marked, _ := meta["tap_marked"].(bool); !marked {
+		t.Fatalf("expected tap_marked=true in screenshot metadata: %+v", meta)
+	}
+	if lastTap, ok := meta["last_tap"].(map[string]any); !ok || lastTap["x"].(float64) != 540 || lastTap["y"].(float64) != 1200 {
+		t.Fatalf("expected last_tap 540,1200 in metadata, got %+v", meta["last_tap"])
+	}
+	env, body = callToolInTest(t, ts, tok, 3, "phone_screenshot", map[string]any{"width": 360, "mark_last_tap": false})
+	if env.Result.IsError {
+		t.Fatalf("screenshot without marker failed: %s", body)
+	}
+	if meta := textMeta(t, env); meta["tap_marked"] == true {
+		t.Fatalf("expected tap_marked=false when mark_last_tap=false: %+v", meta)
+	}
+
+	// Landscape rotation swaps the logical target dims: 500,500 => 1200,540.
+	be.mu.Lock()
+	be.rotation = 1
+	be.mu.Unlock()
+	env, body = callToolInTest(t, ts, tok, 4, "phone_tap", map[string]any{"x": 500, "y": 500, "return_state": "none"})
+	if env.Result.IsError {
+		t.Fatalf("landscape tap failed: %s", body)
+	}
+	be.mu.Lock()
+	got = be.lastTap
+	be.rotation = 0
+	be.mu.Unlock()
+	if got != [2]int{1200, 540} {
+		t.Fatalf("landscape norm1000 tap = %v, want [1200 540]", got)
+	}
+
+	// Virtual display: 500,500 on 720x1600 => 360,800; 1000,1000 clamps to last pixel.
+	env, body = callToolInTest(t, ts, tok, 5, "phone_vdisplay_create", map[string]any{"width": 720, "height": 1600, "dpi": 300})
+	if env.Result.IsError {
+		t.Fatalf("vdisplay create failed: %s", body)
+	}
+	env, body = callToolInTest(t, ts, tok, 6, "phone_tap", map[string]any{"display_id": 5, "x": 500, "y": 500, "return_state": "none"})
+	if env.Result.IsError {
+		t.Fatalf("vdisplay norm1000 tap failed: %s", body)
+	}
+	be.mu.Lock()
+	gotDisplay, gotTap := be.lastDisplayID, be.lastTap
+	be.mu.Unlock()
+	if gotDisplay != 5 || gotTap != [2]int{360, 800} {
+		t.Fatalf("vdisplay norm1000 tap = display %d tap %v, want 5 [360 800]", gotDisplay, gotTap)
+	}
+	env, body = callToolInTest(t, ts, tok, 7, "phone_tap", map[string]any{"display_id": 5, "x": 1000, "y": 1000, "coord_space": "norm1000", "return_state": "none"})
+	if env.Result.IsError {
+		t.Fatalf("vdisplay max norm1000 tap failed: %s", body)
+	}
+	be.mu.Lock()
+	gotTap = be.lastTap
+	be.mu.Unlock()
+	if gotTap != [2]int{719, 1599} {
+		t.Fatalf("vdisplay max norm1000 tap = %v, want [719 1599]", gotTap)
+	}
+
+	env, body = callToolInTest(t, ts, tok, 8, "phone_tap", map[string]any{"x": 1001, "y": 500, "return_state": "none"})
+	if !env.Result.IsError || !strings.Contains(string(body), "0..1000") {
+		t.Fatalf("expected norm1000 range error, got %s", body)
+	}
+}
+
+func TestActionReturnStateAndVerifiedInput(t *testing.T) {
+	_, be, _, ts := newTestServer(t)
+	tok := "test-secret-token-123456"
+
+	env, body := callToolInTest(t, ts, tok, 1, "phone_tap", map[string]any{"x": 500, "y": 500})
+	if env.Result.IsError {
+		t.Fatalf("phone_tap with default return_state failed: %s", body)
+	}
+	if len(env.Result.Content) < 2 {
+		t.Fatalf("expected action metadata plus post-action state, got %+v", env.Result.Content)
+	}
+	meta := textMeta(t, env)
+	if meta["state_kind"] != "diff" || meta["return_state"] != "diff" {
+		t.Fatalf("unexpected return_state metadata: %+v", meta)
+	}
+	stateText, _ := env.Result.Content[len(env.Result.Content)-1]["text"].(string)
+	if !strings.Contains(stateText, "Post-action state") || !strings.Contains(stateText, "[1] Button") {
+		t.Fatalf("expected first-frame full state in post-action state, got %q", stateText)
+	}
+
+	env, body = callToolInTest(t, ts, tok, 2, "phone_tap_and_type", map[string]any{"node_id": 2, "text": "你好世界", "wait_ms": 0})
+	if env.Result.IsError {
+		t.Fatalf("phone_tap_and_type failed: %s", body)
+	}
+	meta = textMeta(t, env)
+	if verified, _ := meta["verified"].(bool); !verified {
+		t.Fatalf("expected verified=true after node readback, meta=%+v", meta)
+	}
+	if meta["state_kind"] != "diff" {
+		t.Fatalf("expected attached post-action diff state, meta=%+v", meta)
+	}
+	be.mu.Lock()
+	gotText := be.lastText
+	be.mu.Unlock()
+	if gotText != "你好世界" {
+		t.Fatalf("unexpected input text %q", gotText)
+	}
+
+	env, body = callToolInTest(t, ts, tok, 3, "phone_key", map[string]any{"keycode": "BACK", "settle_ms": 0, "return_state": "none"})
+	if env.Result.IsError {
+		t.Fatalf("phone_key alias failed: %s", body)
+	}
+	be.mu.Lock()
+	gotKey := be.lastKey
+	be.mu.Unlock()
+	if gotKey != "BACK" {
+		t.Fatalf("phone_key alias sent key %q, want BACK", gotKey)
+	}
+	env, body = callToolInTest(t, ts, tok, 4, "phone_device_info", nil)
+	if env.Result.IsError || !strings.Contains(string(body), "version") || !strings.Contains(string(body), "guard") {
+		t.Fatalf("phone_device_info alias failed: %s", body)
+	}
+}
+
+func TestBatchReadOnlyConcurrencyAndWriteSerialization(t *testing.T) {
+	_, be, _, ts := newTestServer(t)
+	tok := "test-secret-token-123456"
+	be.mu.Lock()
+	be.uiTreeDelay = 260 * time.Millisecond
+	be.mu.Unlock()
+	batch := []map[string]any{
+		{"jsonrpc": "2.0", "id": 101, "method": "tools/call", "params": map[string]any{"name": "phone_ui_tree", "arguments": map[string]any{"full": true, "max_tokens": 400}}},
+		{"jsonrpc": "2.0", "id": 102, "method": "tools/call", "params": map[string]any{"name": "phone_ui_tree", "arguments": map[string]any{"full": true, "max_tokens": 401}}},
+	}
+	start := time.Now()
+	_, body := postMCP(t, ts, tok, "", batch)
+	elapsed := time.Since(start)
+	if elapsed < 240*time.Millisecond || elapsed > 450*time.Millisecond {
+		t.Fatalf("expected two 260ms read-only calls to run concurrently (elapsed=%v): %s", elapsed, body)
+	}
+	var batchResp []struct {
+		ID     int `json:"id"`
+		Result struct {
+			IsError bool `json:"isError"`
+		} `json:"result"`
+	}
+	if err := json.Unmarshal(body, &batchResp); err != nil {
+		t.Fatalf("decode batch response: %v (%s)", err, body)
+	}
+	if len(batchResp) != 2 || batchResp[0].ID != 101 || batchResp[1].ID != 102 || batchResp[0].Result.IsError || batchResp[1].Result.IsError {
+		t.Fatalf("unexpected batch response: %s", body)
+	}
+
+	// State-changing calls in a batch stay serialized in input order.
+	_, be2, _, ts2 := newTestServer(t)
+	be2.mu.Lock()
+	be2.tapDelay = 80 * time.Millisecond
+	be2.mu.Unlock()
+	writeBatch := []map[string]any{
+		{"jsonrpc": "2.0", "id": 201, "method": "tools/call", "params": map[string]any{"name": "phone_tap", "arguments": map[string]any{"x": 100, "y": 100, "return_state": "none"}}},
+		{"jsonrpc": "2.0", "id": 202, "method": "tools/call", "params": map[string]any{"name": "phone_tap", "arguments": map[string]any{"x": 200, "y": 200, "return_state": "none"}}},
+	}
+	start = time.Now()
+	_, body = postMCP(t, ts2, tok, "", writeBatch)
+	elapsed = time.Since(start)
+	if elapsed < 150*time.Millisecond {
+		t.Fatalf("expected two delayed writes to serialize (elapsed=%v): %s", elapsed, body)
+	}
+	if err := json.Unmarshal(body, &batchResp); err != nil || len(batchResp) != 2 || batchResp[0].ID != 201 || batchResp[1].ID != 202 {
+		t.Fatalf("unexpected write batch response: %v %s", err, body)
+	}
+}
+
+func TestScreenDiffLoopGuardAndProfiles(t *testing.T) {
+	_, be, _, ts := newTestServer(t)
+	tok := "test-secret-token-123456"
+	_, body := callToolInTest(t, ts, tok, 1, "phone_ui_tree", map[string]any{"full": true})
+	if !strings.Contains(string(body), "[2] EditText") {
+		t.Fatalf("first full UI tree missing expected node: %s", body)
+	}
+	_, body = callToolInTest(t, ts, tok, 2, "phone_ui_tree", map[string]any{})
+	if !strings.Contains(string(body), "ScreenDiff: no changes (2 nodes)") {
+		t.Fatalf("expected no-change ScreenDiff, got: %s", body)
+	}
+	be.mu.Lock()
+	be.customTree = &backend.UITreeResult{
+		Package: "com.microsoft.emmx", Activity: ".Main",
+		Nodes: []backend.UINode{
+			{ID: 1, Type: "Button", Label: "确认", Bounds: [4]int{100, 200, 300, 280}},
+			{ID: 2, Type: "EditText", Label: "搜索", Bounds: [4]int{50, 100, 950, 180}},
+			{ID: 3, Type: "Button", Label: "新增按钮", Bounds: [4]int{400, 500, 700, 580}},
+		},
+		NodeCount: 3, RawCount: 20, ScreenWidth: 1080, ScreenHeight: 2400,
+		Text: "[1] Button: 确认\n[2] EditText: 搜索\n[3] Button: 新增按钮",
+	}
+	be.mu.Unlock()
+	_, body = callToolInTest(t, ts, tok, 3, "phone_ui_tree", map[string]any{})
+	if !strings.Contains(string(body), "ScreenDiff: diff") || !strings.Contains(string(body), "+ [3]") {
+		t.Fatalf("expected added-node increment, got: %s", body)
+	}
+
+	// LoopGuard: third identical ineffective tap warns; sixth is blocked.
+	_, _, _, ts2 := newTestServer(t)
+	repeatArgs := map[string]any{"x": 500, "y": 500, "return_state": "none"}
+	for i := 0; i < 5; i++ {
+		env, body := callToolInTest(t, ts2, tok, 10+i, "phone_tap", repeatArgs)
+		if env.Result.IsError {
+			t.Fatalf("call %d unexpectedly failed: %s", i+1, body)
+		}
+		if i >= 2 && !strings.Contains(string(body), "LoopGuard:") {
+			t.Fatalf("call %d expected LoopGuard warning, got: %s", i+1, body)
+		}
+	}
+	env, body := callToolInTest(t, ts2, tok, 20, "phone_tap", repeatArgs)
+	if !env.Result.IsError || !strings.Contains(string(body), "LoopGuard: blocked") {
+		t.Fatalf("expected sixth identical call to be blocked by LoopGuard, got: %s", body)
+	}
+
+	// Compact GUI profile: 12 tools, no capture/low-level tools, annotations present.
+	_, _, _, guiTS := newTestServerWithProfile(t, "gui")
+	_, body = postMCP(t, guiTS, tok, "", map[string]any{"jsonrpc": "2.0", "id": 30, "method": "tools/list"})
+	var guiList struct {
+		Result struct {
+			Tools []struct {
+				Name        string         `json:"name"`
+				Annotations map[string]any `json:"annotations"`
+			} `json:"tools"`
+		} `json:"result"`
+	}
+	if err := json.Unmarshal(body, &guiList); err != nil {
+		t.Fatalf("decode gui tools: %v", err)
+	}
+	if len(guiList.Result.Tools) != 12 {
+		t.Fatalf("expected 12 gui profile tools, got %d", len(guiList.Result.Tools))
+	}
+	guiNames := map[string]bool{}
+	for _, td := range guiList.Result.Tools {
+		guiNames[td.Name] = true
+		if td.Annotations == nil {
+			t.Fatalf("tool %s missing annotations", td.Name)
+		}
+	}
+	if guiNames["phone_net_capture"] || !guiNames["phone_tap"] || !guiNames["phone_vdisplay_create"] {
+		t.Fatalf("unexpected gui profile tool set: %v", guiNames)
+	}
+	_, _, _, fullTS := newTestServer(t)
+	_, body = postMCP(t, fullTS, tok, "", map[string]any{"jsonrpc": "2.0", "id": 31, "method": "tools/list"})
+	var fullList struct {
+		Result struct {
+			Tools []struct {
+				Name        string         `json:"name"`
+				Annotations map[string]any `json:"annotations"`
+			} `json:"tools"`
+		} `json:"result"`
+	}
+	if err := json.Unmarshal(body, &fullList); err != nil {
+		t.Fatalf("decode full tools: %v", err)
+	}
+	fullNames := map[string]map[string]any{}
+	for _, td := range fullList.Result.Tools {
+		fullNames[td.Name] = td.Annotations
+	}
+	if len(fullList.Result.Tools) != 33 || fullNames["phone_key"] == nil || fullNames["phone_device_info"] == nil || fullNames["phone_net_capture"] == nil {
+		t.Fatalf("unexpected full tool set (%d tools)", len(fullList.Result.Tools))
+	}
+	if fullNames["phone_status"]["readOnlyHint"] != true || fullNames["phone_net_capture"]["readOnlyHint"] != false {
+		t.Fatalf("unexpected readOnly annotations: status=%v netcap=%v", fullNames["phone_status"], fullNames["phone_net_capture"])
+	}
+}
+
+func TestProtectedScreenResponse(t *testing.T) {
+	_, be, _, ts := newTestServer(t)
+	tok := "test-secret-token-123456"
+	be.mu.Lock()
+	be.blackShot = true
+	be.mu.Unlock()
+	env, body := callToolInTest(t, ts, tok, 1, "phone_screenshot", map[string]any{"width": 360})
+	if env.Result.IsError {
+		t.Fatalf("protected screenshot should return structured flags, not a hard error: %s", body)
+	}
+	found := false
+	for _, block := range env.Result.Content {
+		if block["type"] != "text" {
+			continue
+		}
+		text, _ := block["text"].(string)
+		var meta map[string]any
+		if json.Unmarshal([]byte(text), &meta) == nil && meta["protected_screen"] == true && meta["need_user_takeover"] == true {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("missing protected_screen/need_user_takeover flags: %+v", env.Result.Content)
+	}
+	for _, block := range env.Result.Content {
+		if block["type"] == "image" {
+			t.Fatalf("protected screenshot should not attach an image block: %+v", env.Result.Content)
+		}
+	}
+
+	// Action tool with return_state=screenshot propagates the same flags.
+	env, body = callToolInTest(t, ts, tok, 2, "phone_tap", map[string]any{"x": 500, "y": 500, "return_state": "screenshot"})
+	if env.Result.IsError {
+		t.Fatalf("tap with screenshot state failed: %s", body)
+	}
+	meta := textMeta(t, env)
+	if meta["protected_screen"] != true || meta["need_user_takeover"] != true {
+		t.Fatalf("expected protected flags on action screenshot, got %+v", meta)
 	}
 }
